@@ -7,146 +7,39 @@
 //   20261125120000_get470_drop_agreement_v1_1.sql   (P0)
 //   20261125121000_get470_registry_columns.sql      (P1, migration A)
 //   20261125122000_get470_legal_registry.sql        (P2, migration B)
+//   20261126120000_get470_drop_legacy_acceptances.sql (GET-486 A1 = GET-470 P7: legacy table dropped)
 // and asserts the P0/P2 test lists of implementation.md that can run offline — including the
 // destructive ones (registry/ledger immutability, truncate, user deletion) that must never
 // run against live staging (those are also in supabase/tests/sql/legal_destructive.sql for a
 // psql run on a Supabase branch).
 //
+// The stand-in still creates public.agreement_acceptances: it models the schema BEFORE GET-470,
+// which the historical migrations (P0, B's backfill) need. After `migrated()` the table is gone
+// (GET-486 A1), so every current-state test runs against the ledger-only schema.
+//
 // Run (from the supabase repo root):
 //   DENO_NO_PACKAGE_JSON=1 deno test -A supabase/tests/get470_legal_registry_test.ts
 //   no local Deno: DENO_NO_PACKAGE_JSON=1 npx -y deno@2.1.4 test -A supabase/tests/get470_legal_registry_test.ts
-import { assert, assertEquals, assertRejects } from 'jsr:@std/assert@1'
-import { PGlite } from 'npm:@electric-sql/pglite@0.2.17'
-
-const read = (f: string) => Deno.readTextFile(new URL(`../migrations/${f}`, import.meta.url))
-
-const GET330 = await read('20261111120000_get330_agreement_v1_1.sql')
-const GET357 = await read('20261111130000_get357_agreement_rollout.sql')
-const GET332 = await read('20261017120000_get332_sales_anonymity.sql')
-const P0 = await read('20261125120000_get470_drop_agreement_v1_1.sql')
-const MIG_A = await read('20261125121000_get470_registry_columns.sql')
-const MIG_B = await read('20261125122000_get470_legal_registry.sql')
-
-const V10_SHA = '673fb82af840b1e6d2ab16097ad973d35159bb840f1bc44e5bf256a9213c13a0'
-const SHA_B = 'b'.repeat(64)
-const SHA_C = 'c'.repeat(64)
-
-// GET-332 §1 only (the purchase stamp); §2+ need tables this stand-in doesn't model.
-const GET332_S1 = GET332.slice(0, GET332.indexOf('-- 2. The creator'))
-
-// Shapes from 20260503161943_remote_schema.sql, 20260503212044, 20260503222540, 20260519082724,
-// 20260601120000, 20261012152621 (only the columns the GET-470 migrations touch).
-const STAND_IN = `
-create role anon; create role authenticated; create role service_role bypassrls;
-create schema auth;
-create table auth.users (id uuid primary key default gen_random_uuid(), email text, created_at timestamptz default now());
-create function auth.uid() returns uuid language sql stable as
-  $$ select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid $$;
-grant usage on schema auth to anon, authenticated, service_role;
-grant execute on function auth.uid() to anon, authenticated, service_role;
-create schema storage;
-create table storage.buckets (id text primary key, name text, public boolean);
-create table storage.objects (id uuid primary key default gen_random_uuid(), bucket_id text, name text);
-alter table storage.objects enable row level security;
-
-alter default privileges in schema public grant all on tables to anon, authenticated, service_role;
-alter default privileges in schema public grant execute on functions to anon, authenticated, service_role;
-
-create table public.users (
-  id uuid primary key default gen_random_uuid(),
-  auth_user_id uuid, email varchar, is_creator boolean default false, agreement_version varchar);
-
-create table public.agreement_versions (
-  id uuid primary key default gen_random_uuid(),
-  version varchar not null, title varchar not null, url varchar not null,
-  effective_date date not null, is_current boolean default false, changelog text,
-  created_at timestamptz default now(), bucket_path text, content_type text);
-alter table public.agreement_versions add constraint agreement_versions_version_key unique (version);
-alter table public.agreement_versions enable row level security;
-create policy "Public read" on public.agreement_versions for select using (true);
-
-create table public.agreement_acceptances (
-  id uuid primary key default gen_random_uuid(),
-  auth_user_id uuid not null, email text not null, signature_name text not null,
-  version varchar not null references public.agreement_versions(version),
-  ip text, accepted_at timestamptz not null default now());
-alter table public.agreement_acceptances enable row level security;
-
-insert into public.agreement_versions (version, title, url, effective_date, is_current, bucket_path, content_type)
-values ('v1.0', 'Terms of Service',
-        'https://xeqjairmlwnjtmselyvo.supabase.co/storage/v1/object/public/creator-agreements/terms/creator-agreement-v1.0.html',
-        '2026-05-03', true, 'terms/creator-agreement-v1.0.html', 'text/html');
-
-create table public.inquiries (
-  id uuid primary key default gen_random_uuid(),
-  requester_auth_user_id uuid, is_anonymous boolean not null default false,
-  status text not null default 'open', audience text not null default 'all_insyters',
-  open_until timestamptz, insyts_wanted integer default 1);
-create table public.inquiry_targets (inquiry_id uuid, creator_auth_user_id uuid);
-create table public.inquiry_proposals (
-  id uuid primary key default gen_random_uuid(),
-  inquiry_id uuid references public.inquiries(id),
-  insyter_auth_user_id uuid, status text not null default 'submitted',
-  abstract text not null, outline_html text not null, read_time_min integer not null,
-  price_cents integer not null, deliver_by date not null, terms_accepted_at timestamptz not null,
-  attached_insyt_id uuid, created_at timestamptz not null default now());
-create table public.insyts (
-  insyt_id text primary key, creator_email text, visibility text default 'public', inquiry_proposal_id uuid);
-create table public.purchases (
-  id bigint generated by default as identity primary key,
-  insyt_id text, buyer_email text, stripe_session_id text, stripe_blob json,
-  creator_email varchar, amount_paid bigint, is_anonymous boolean not null default false);
-create table public.creator_subscriptions (
-  id uuid primary key default gen_random_uuid(), subscriber_id uuid, creator_id uuid);
-`
-
-type Db = PGlite
-
-async function base(): Promise<Db> {
-  const pg = new PGlite()
-  await pg.exec(STAND_IN)
-  await pg.exec(GET330)
-  await pg.exec(GET357)
-  await pg.exec(GET332_S1)
-  return pg
-}
-
-async function migrated(seed = ''): Promise<Db> {
-  const pg = await base()
-  if (seed) await pg.exec(seed)
-  await pg.exec(P0)
-  await pg.exec(MIG_A)
-  await pg.exec(MIG_B)
-  return pg
-}
-
-async function user(pg: Db, email: string): Promise<string> {
-  const id = (await pg.query<{ id: string }>(`insert into auth.users (email) values ($1) returning id`, [email])).rows[0].id
-  await pg.query(`insert into public.users (auth_user_id, email, is_creator) values ($1, $2, true)`, [id, email])
-  return id
-}
-
-async function publish(pg: Db, type: string, version: string, sha: string, current = false, display: string | null = null) {
-  await pg.query(
-    `insert into public.agreement_versions (document_type, version, title, url, effective_date, is_current, sha256, display_text)
-     values ($1, $2, $3, $4, '2026-12-01', $5, $6, $7)`,
-    [type, version, `${type} ${version}`, `https://x/legal-documents/${type}/${version}.html`, current, sha, display],
-  )
-}
-
-async function one<T>(pg: Db, sql: string, params: unknown[] = []): Promise<T> {
-  return (await pg.query<T>(sql, params)).rows[0]
-}
-
-async function code(p: Promise<unknown>): Promise<string | undefined> {
-  const err = await assertRejects(() => p)
-  return (err as { code?: string }).code
-}
-
-async function msg(p: Promise<unknown>): Promise<string> {
-  const err = await assertRejects(() => p)
-  return String((err as Error).message)
-}
+import { assert, assertEquals } from 'jsr:@std/assert@1'
+import {
+  DROP_LEGACY,
+  MIG_A,
+  MIG_B,
+  P0,
+  SHA_B,
+  SHA_C,
+  V10_SHA,
+  base,
+  code,
+  migrated,
+  msg,
+  one,
+  publish,
+  tableExists,
+  throughB,
+  user,
+  type Db,
+} from './_legal_pglite.ts'
 
 const rec = (pg: Db, args: unknown[]) =>
   pg.query<{ id: string | null }>(
@@ -376,7 +269,7 @@ Deno.test('buyer_terms_status: null-current → accepted; current → needs a ro
   assertEquals((await st() as { accepted_buyer_terms: boolean }).accepted_buyer_terms, true)
 })
 
-Deno.test('record_insyter_acceptance: legacy + ledger in one go; become_insyter then reaccept; stale writes nothing', async () => {
+Deno.test('record_insyter_acceptance: one ledger row per call; become_insyter then reaccept; stale writes nothing (AC2.6)', async () => {
   const pg = await migrated()
   const u = await user(pg, 'ins@getinsyts.test')
   const call = (v: string) =>
@@ -388,13 +281,15 @@ Deno.test('record_insyter_acceptance: legacy + ledger in one go; become_insyter 
     { context: 'become_insyter', signature_name: 'Ana', sha256: V10_SHA, email: 'ins@getinsyts.test', ip: '198.51.100.7' },
     { context: 'reaccept', signature_name: 'Ana', sha256: V10_SHA, email: 'ins@getinsyts.test', ip: '198.51.100.7' },
   ])
-  assertEquals((await one<{ n: number }>(pg, `select count(*)::int n from agreement_acceptances where auth_user_id = $1 and ip = '198.51.100.7'`, [u])).n, 2)
   assertEquals(await msg(call('v2.0')), 'terms_changed')
   assertEquals(await msg(pg.query(`select public.record_insyter_acceptance($1, null, '  ', 'v1.0')`, [u])), 'signature_required')
-  assertEquals((await one<{ n: number }>(pg, `select count(*)::int n from agreement_acceptances where auth_user_id = $1`, [u])).n, 2)
+  assertEquals((await one<{ n: number }>(pg, `select count(*)::int n from terms_acceptances where auth_user_id = $1`, [u])).n, 2)
+  // "no email for user" is kept on purpose (AC2.3 step 2)
+  const noMail = (await one<{ id: string }>(pg, `insert into auth.users (email) values (null) returning id`)).id
+  assertEquals(await code(pg.query(`select public.record_insyter_acceptance($1, null, 'X', 'v1.0')`, [noMail])), '22004')
 })
 
-Deno.test('deleting an auth user with legacy + ledger rows succeeds and anonymises both (AC8.1–8.3)', async () => {
+Deno.test('deleting an auth user with ledger rows succeeds and anonymises them (AC8.1–8.3, AC2.5)', async () => {
   const pg = await migrated()
   const u = await user(pg, 'gone@getinsyts.test')
   const keep = await user(pg, 'stay@getinsyts.test')
@@ -403,9 +298,6 @@ Deno.test('deleting an auth user with legacy + ledger rows succeeds and anonymis
   await pg.query(`delete from auth.users where id = $1`, [u])
   assertEquals(await one(pg, `select auth_user_id, email, signature_name, ip, user_agent, anonymised_at is not null a from terms_acceptances where auth_user_id = $1`, [u]), {
     auth_user_id: u, email: null, signature_name: null, ip: null, user_agent: null, a: true,
-  })
-  assertEquals(await one(pg, `select email, signature_name, ip from agreement_acceptances where auth_user_id = $1`, [u]), {
-    email: 'deleted-user', signature_name: 'deleted-user', ip: null,
   })
   assertEquals((await one<{ email: string }>(pg, `select email from terms_acceptances where auth_user_id = $1`, [keep])).email, 'stay@getinsyts.test')
 })
@@ -530,7 +422,7 @@ Deno.test('submit_inquiry_proposal: stamps agreement_version + proposal ledger r
 Deno.test('backfill: every legacy acceptance gets a become_insyter twin; malformed ip → null (AC2.6)', async () => {
   const u1 = crypto.randomUUID()
   const u2 = crypto.randomUUID()
-  const pg = await migrated(`
+  const pg = await throughB(`
     insert into agreement_acceptances (auth_user_id, email, signature_name, version, ip, accepted_at) values
       ('${u1}', 'a@x', 'A', 'v1.0', '203.0.113.1', '2026-06-01T00:00:00Z'),
       ('${u2}', 'b@x', 'B', 'v1.0', 'unknown, 10.0.0.1', '2026-06-02T00:00:00Z');`)
@@ -547,4 +439,93 @@ Deno.test('storage: public legal-documents bucket with a read-only policy', asyn
   assertEquals((await pg.query(`select policyname, cmd from pg_policies where schemaname = 'storage'`)).rows, [
     { policyname: 'legal-documents public read', cmd: 'SELECT' },
   ])
+})
+
+// ---------------------------------------------------------------------------- GET-486 A1: legacy table dropped
+
+Deno.test('A1: table + helper gone; both RPCs ledger-only and still service_role-only (AC2.3)', async () => {
+  const pg = await migrated()
+  assertEquals(await tableExists(pg, 'public.agreement_acceptances'), false)
+  assertEquals((await one<{ n: number }>(pg, `select count(*)::int n from pg_proc where proname = 'get470_safe_inet'`)).n, 0)
+  assertEquals((await one<{ n: number }>(pg,
+    `select count(*)::int n from pg_proc where prosrc ilike '%agreement_acceptances%'`)).n, 0)
+  for (const fn of ['record_insyter_acceptance(uuid, text, text, text, text, text)', 'anonymise_terms_acceptances(uuid)']) {
+    assertEquals(await one(pg, `select has_function_privilege('authenticated', 'public.${fn}', 'execute') a,
+                                       has_function_privilege('anon', 'public.${fn}', 'execute') b,
+                                       has_function_privilege('service_role', 'public.${fn}', 'execute') s`), { a: false, b: false, s: true }, fn)
+  }
+})
+
+Deno.test('A1 guard: a legacy row without its ledger twin → raises, nothing dropped (AC2.2, AC2.3)', async () => {
+  for (const seed of [
+    // no twin at all (written behind the RPC's back after the backfill)
+    `insert into agreement_acceptances (auth_user_id, email, signature_name, version, accepted_at)
+       values (gen_random_uuid(), 'x@y', 'X', 'v1.0', '2026-07-01T00:00:00Z')`,
+    // twin exists but the names differ
+    `with a as (insert into agreement_acceptances (auth_user_id, email, signature_name, version, accepted_at)
+                values (gen_random_uuid(), 'x@y', 'Legacy Name', 'v1.0', '2026-07-02T00:00:00Z') returning *)
+     insert into terms_acceptances (auth_user_id, email, signature_name, document_type, version, sha256, context, accepted_at)
+       select auth_user_id, email, 'Other Name', 'insyter_agreement', 'v1.0', '${V10_SHA}', 'become_insyter', accepted_at from a`,
+    // legacy tokenised but the twin was never anonymised
+    `with a as (insert into agreement_acceptances (auth_user_id, email, signature_name, version, accepted_at)
+                values (gen_random_uuid(), 'deleted-user', 'deleted-user', 'v1.0', '2026-07-03T00:00:00Z') returning *)
+     insert into terms_acceptances (auth_user_id, email, signature_name, document_type, version, sha256, context, accepted_at)
+       select auth_user_id, 'x@y', 'Name', 'insyter_agreement', 'v1.0', '${V10_SHA}', 'become_insyter', accepted_at from a`,
+  ]) {
+    const pg = await throughB()
+    await pg.exec(seed)
+    const m = await msg(pg.exec(DROP_LEGACY))
+    assert(m.includes('have no ledger twin'), m)
+    await pg.exec('rollback')
+    assertEquals(await tableExists(pg, 'public.agreement_acceptances'), true)
+    assertEquals((await one<{ n: number }>(pg, `select count(*)::int n from pg_proc where proname = 'get470_safe_inet'`)).n, 1)
+    assertEquals((await one<{ n: number }>(pg,
+      `select count(*)::int n from pg_proc where proname = 'record_insyter_acceptance' and prosrc ilike '%agreement_acceptances%'`)).n, 1)
+  }
+})
+
+Deno.test('A1: backfilled twin of a user deleted before GET-470 is anonymised by the migration', async () => {
+  const ghost = crypto.randomUUID() // never in auth.users: deleted before the delete trigger existed
+  let stay = ''
+  const pg = await migrated(
+    `insert into agreement_acceptances (auth_user_id, email, signature_name, version, ip, accepted_at)
+       values ('${ghost}', 'ghost@x', 'Ghost', 'v1.0', '203.0.113.9', '2026-06-01T00:00:00Z');`,
+    async (db) => {
+      assertEquals((await one<{ e: string }>(db, `select email e from terms_acceptances where auth_user_id = $1`, [ghost])).e, 'ghost@x')
+      stay = await user(db, 'stay@getinsyts.test')
+      await db.query(`select public.record_insyter_acceptance($1, null, 'Stay', 'v1.0', '1.2.3.4', 'UA')`, [stay])
+    },
+  )
+  assertEquals(await one(pg, `select email, signature_name, ip, user_agent, anonymised_at is not null a from terms_acceptances where auth_user_id = $1`, [ghost]), {
+    email: null, signature_name: null, ip: null, user_agent: null, a: true,
+  })
+  // a live user's row is untouched
+  assertEquals(await one(pg, `select signature_name, anonymised_at from terms_acceptances where auth_user_id = $1`, [stay]), {
+    signature_name: 'Stay', anonymised_at: null,
+  })
+})
+
+Deno.test('A1: a user deleted under GET-470 (tokenised legacy ↔ anonymised twin) passes the guard', async () => {
+  const pg = await migrated('', async (db) => {
+    const u = await user(db, 'gone@getinsyts.test')
+    await db.query(`select public.record_insyter_acceptance($1, null, 'Gone', 'v1.0', '1.2.3.4', 'UA')`, [u])
+    await db.query(`delete from auth.users where id = $1`, [u])
+    assertEquals((await one<{ s: string }>(db, `select signature_name s from agreement_acceptances where auth_user_id = $1`, [u])).s, 'deleted-user')
+  })
+  assertEquals(await tableExists(pg, 'public.agreement_acceptances'), false)
+  assertEquals((await one<{ n: number }>(pg, `select count(*)::int n from terms_acceptances where anonymised_at is not null`)).n, 1)
+})
+
+Deno.test('A1 pre-check (prod-ops/get486-legacy-precheck.sql) agrees with the guard and only reads', async () => {
+  const PRECHECK = await Deno.readTextFile(new URL('../prod-ops/get486-legacy-precheck.sql', import.meta.url))
+  assert(!/\b(insert|update|delete|drop|alter|create|truncate|grant|revoke)\b/i.test(PRECHECK.replace(/--.*$/gm, '')), 'select-only')
+  const pg = await throughB(`
+    insert into agreement_acceptances (auth_user_id, email, signature_name, version, accepted_at)
+      values ('${crypto.randomUUID()}', 'g@x', 'G', 'v1.0', '2026-06-01T00:00:00Z');`)
+  type R = { legacy_rows: number; unmatched_legacy_rows: number; orphan_ledger_users: number; functions_reading_legacy: string[] }
+  const clean = (await pg.query<R>(PRECHECK)).rows[0]
+  assertEquals([Number(clean.legacy_rows), Number(clean.unmatched_legacy_rows), Number(clean.orphan_ledger_users)], [1, 0, 1])
+  assertEquals(clean.functions_reading_legacy, ['public.anonymise_terms_acceptances', 'public.record_insyter_acceptance'])
+  await pg.exec(`insert into agreement_acceptances (auth_user_id, email, signature_name, version) values (gen_random_uuid(), 'x@y', 'X', 'v1.0')`)
+  assertEquals(Number((await pg.query<R>(PRECHECK)).rows[0].unmatched_legacy_rows), 1)
 })

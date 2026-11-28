@@ -137,7 +137,11 @@ per-type uniqueness + one current per type, registry immutability (incl. delete/
 grants, every RPC (sha copy, `terms_changed`, `ref_once`, null-current), append-only ledger +
 anonymise path, user deletion anonymising legacy + ledger rows, purchase stamps in both insert
 orders (GET-332 anonymity still green), `purchases_rn_session_once`, notices per type,
-`submit_inquiry_proposal` (D-8) and the legacy backfill. 22 tests, ~7 s.
+`submit_inquiry_proposal` (D-8) and the legacy backfill. Since GET-486 A1 it also applies
+`20261126120000_get470_drop_legacy_acceptances.sql` (every current-state test runs on the
+ledger-only schema) and checks the drop's guard (unmatched legacy row → raises, nothing dropped),
+the anonymising of pre-GET-470 orphan twins, the tokenised ↔ anonymised pair passing, and that
+`prod-ops/get486-legacy-precheck.sql` agrees with the guard. 27 tests, ~9 s.
 
 ```bash
 DENO_NO_PACKAGE_JSON=1 npx -y deno@2.1.4 test -A supabase/tests/get470_legal_registry_test.ts
@@ -156,3 +160,79 @@ SUPABASE_SERVICE_ROLE_KEY=<staging service-role key> python3 supabase/tests/lega
 **psql:** `sql/legal_v11_guard.sql` (read-only; safe on prod for the P0 dry-run) and
 `sql/legal_destructive.sql` (Supabase branch / local DB only — refuses the staging and prod hosts;
 rolled back at the end).
+
+## GET-486 B3 — deductions & holds ledger (`insyter_deductions`)
+
+**Offline (PGlite, no network/secrets):** `get486_insyter_deductions_test.ts` runs
+`20261126160000_get486_insyter_deductions.sql` on a stand-in (users, insyts, purchases,
+subscription_invoices, creator_payouts + items with their unique indexes) and asserts
+`record_insyter_deduction` (ownership, reason 1–500, `rule_ref` for claims, hold release = same
+amount + once, correction ≤ remaining, refund/chargeback once per sale, GET-487's `stripe` shape),
+immutability (no update except settle-once, no delete/truncate, service role SELECT-only), the
+derived status of `insyter_deductions_for`, `create_payout_with_settlement` (one transaction; a
+hold / settled / foreign row rolls the payout back; 23505 stays), the grants, AC5.8 (no FK to
+users) and idempotency. 12 tests, ~3 s.
+
+```bash
+DENO_NO_PACKAGE_JSON=1 npx -y deno@2.1.4 test -A supabase/tests/get486_insyter_deductions_test.ts
+```
+
+**Live on staging (PostgREST, after the migration is applied):** `legal_deductions_test.py` —
+hold/release/claim/correction rules, derived status, PATCH/DELETE refused with the service key,
+42501 for anon/authenticated on every RPC, no RLS read with a real token, and the account delete
+leaving the rows unchanged. It never records a payout (a payout references `users` with no
+ON DELETE, so the throwaway would become undeletable). Rows are immutable, so the throwaway's rows
+stay; refuses the prod ref.
+
+```bash
+SUPABASE_SERVICE_ROLE_KEY=<staging service-role key> python3 supabase/tests/legal_deductions_test.py
+```
+
+`sql/legal_destructive.sql` gained a B3 block (delete/truncate/update refused, user delete keeps
+the row); it skips until the table exists on the branch.
+
+## GET-486 B4 — insyt_reports (Report an Insyt)
+
+- `get486_insyt_reports_test.ts` — offline (PGlite): check constraints, the two open-duplicate
+  indexes, no client grants, and the D-9 order-proof deletion trigger with and without B2's
+  `insyt_rules_confirmations` (reporter delete keeps the note, nulls id/email/IP, sets
+  `reporter_deleted_at`).
+  `DENO_NO_PACKAGE_JSON=1 npx -y deno@2.1.4 test -A supabase/tests/get486_insyt_reports_test.ts`
+- `legal_reports_test.py` — live on staging after the migration merges (open-duplicate indexes,
+  constraints, anon/authenticated locked out). Throwaway `get486-reporter-*@getinsyts.test` user.
+- `sql/legal_destructive.sql` — the AC4.10 block (branch/local DB only).
+
+## GET-486 B2 — Content & Image Rules confirmations
+
+**Offline (PGlite, no network/secrets):** `get486_content_rules_test.ts` runs
+`20261126180000_get486_content_rules.sql` on the GET-470 legal schema (shared stand-in
+`_legal_pglite.ts`, also used by `get470_legal_registry_test.ts`) and asserts the `content_rules`
+registry type (immutability still holds), the append-only `insyt_rules_confirmations` + its one
+anonymise path, `record_rules_confirmation` (`rules_changed`, `rules_ticks_invalid`, `not_owner`,
+`rules_not_live`, legacy rows without `correlation_id`/`creator_auth_user_id`),
+`rules_confirmation_needed` (null-current, owner filter, `content_rev` and version moves),
+42501 for `authenticated` on every new RPC, and the D-9 deletion trigger with and without
+`insyt_reports`. 14 tests, ~4 s.
+
+```bash
+DENO_NO_PACKAGE_JSON=1 npx -y deno@2.1.4 test -A supabase/tests/get486_content_rules_test.ts
+```
+
+Edge-fn side (`submit-create-insyt/rules.ts`, `set-insyt-published/logic.ts`):
+
+```bash
+DENO_NO_PACKAGE_JSON=1 npx -y deno@2.1.4 test --allow-env --allow-read \
+  supabase/functions/submit-create-insyt/ supabase/functions/set-insyt-published/
+```
+
+**Live on staging (PostgREST, after the merge applies the migration):** `legal_rules_test.py`
+adapts to whether `content_rules` is current (null-current checks before the make-current, the
+full record/needed/append-only/RLS/deletion checks after). Confirmation rows are permanent;
+the throwaway users are deleted (which anonymises them). Refuses the prod ref.
+
+```bash
+SUPABASE_SERVICE_ROLE_KEY=<staging service-role key> python3 supabase/tests/legal_rules_test.py
+```
+
+`sql/legal_destructive.sql` gained a B2 block (confirmations truncate/delete/update refused; user
+delete keeps + anonymises them; with `insyt_reports` present, the reporter too).

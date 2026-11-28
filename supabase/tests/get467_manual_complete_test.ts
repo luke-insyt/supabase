@@ -1,11 +1,13 @@
 // GET-467 — "Mark as complete" migration, checked on a real Postgres (PGlite, in-process;
 // no Docker, no network, no secrets).
 //
-// Runs 20261126190000_get467_manual_complete.sql on a minimal stand-in of the tables it
+// Runs 20261126190000_get467_manual_complete.sql then its follow-up
+// 20261128200000_get467_complete_without_deliveries.sql on a minimal stand-in of the tables it
 // touches, then asserts inquiry_close_by_requester and inquiry_delivery_bought:
 //   - not_found for a missing inquiry and for another user; already on a completed inquiry;
-//   - refusals: draft / archived / moderated → refused/status; nothing delivered →
-//     refused/nothing_delivered; a delivering proposal → delivering;
+//   - refusals: draft / archived / moderated → refused/status; a delivering proposal → delivering;
+//   - nothing delivered closes too (D1 follow-up, 20261128200000): submitted + accepted → cancelled,
+//     delivered = bought = 0;
 //   - the close: status completed + closed_by_requester_at; submitted and accepted →
 //     cancelled/inquiry_closed; delivered-unbought → cancelled/inquiry_closed_delivered; bought
 //     stays delivered; declined, withdrawn and already-cancelled proposals are untouched (S2-AC2);
@@ -22,9 +24,10 @@
 import { assert, assertEquals } from 'jsr:@std/assert@1'
 import { PGlite } from 'npm:@electric-sql/pglite@0.2.17'
 
-const migration = await Deno.readTextFile(
-  new URL('../migrations/20261126190000_get467_manual_complete.sql', import.meta.url),
-)
+const migration =
+  (await Deno.readTextFile(new URL('../migrations/20261126190000_get467_manual_complete.sql', import.meta.url))) +
+  '\n' +
+  (await Deno.readTextFile(new URL('../migrations/20261128200000_get467_complete_without_deliveries.sql', import.meta.url)))
 
 const STAND_IN = `
 create role anon; create role authenticated; create role service_role;
@@ -137,7 +140,7 @@ Deno.test('already: a completed inquiry changes nothing', async () => {
   assertEquals((await inq(pg, i)).closed, null)
 })
 
-Deno.test('refused: draft, archived and moderated → status; nothing delivered → nothing_delivered', async () => {
+Deno.test('refused: draft, archived and moderated → status', async () => {
   const pg = await db()
   for (const status of ['draft', 'archived']) {
     const i = await inquiry(pg, status)
@@ -148,10 +151,30 @@ Deno.test('refused: draft, archived and moderated → status; nothing delivered 
   await proposal(pg, m, INS(1), 'delivered', await insyt(pg, 's-mod'))
   assertEquals(await close(pg, m), { result: 'refused', reason: 'status' })
 
+})
+
+Deno.test('nothing delivered (D1): the close still runs and cancels submitted + accepted', async () => {
+  const pg = await db()
   const n = await inquiry(pg, 'in_progress')
-  await proposal(pg, n, INS(1), 'accepted')
-  assertEquals(await close(pg, n), { result: 'refused', reason: 'nothing_delivered' })
-  assertEquals((await inq(pg, n)).status, 'in_progress')
+  const a = await proposal(pg, n, INS(1), 'accepted')
+  const p = await proposal(pg, n, INS(2), 'submitted')
+  const d = await proposal(pg, n, INS(3), 'declined')
+  const r = await close(pg, n)
+  assertEquals(r.result, 'ok')
+  assertEquals(r.delivered, 0)
+  assertEquals(r.bought, 0)
+  assertEquals(r.cancelled?.map((c) => c.was).sort(), ['accepted', 'submitted'])
+  assertEquals(await row(pg, a), { status: 'cancelled', cancel_reason: 'inquiry_closed' })
+  assertEquals(await row(pg, p), { status: 'cancelled', cancel_reason: 'inquiry_closed' })
+  assertEquals((await row(pg, d)).status, 'declined')
+  const after = await inq(pg, n)
+  assertEquals(after.status, 'completed')
+  assert(after.closed !== null)
+
+  // No proposals at all: an open inquiry closes cleanly with nothing to cancel.
+  const e = await inquiry(pg, 'open', { wanted: null })
+  assertEquals(await close(pg, e), { result: 'ok', delivered: 0, bought: 0, cancelled: [], wanted: null })
+  assertEquals((await inq(pg, e)).status, 'completed')
 })
 
 Deno.test('delivering: a proposal being published refuses the close', async () => {

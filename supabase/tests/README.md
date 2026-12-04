@@ -236,3 +236,17 @@ SUPABASE_SERVICE_ROLE_KEY=<staging service-role key> python3 supabase/tests/lega
 
 `sql/legal_destructive.sql` gained a B2 block (confirmations truncate/delete/update refused; user
 delete keeps + anonymises them; with `insyt_reports` present, the reporter too).
+
+## get520_gdpr_user_deletion_test.ts — GET-520: GDPR soft delete
+
+Runs `20261204120000_get520_gdpr_user_deletion.sql` on PGlite over a stand-in of every table it
+touches and asserts the soft delete: the profile scrub, every email column (`EMAIL_COLUMNS`
+mirrors the 22 staging email columns, guard (a)), hidden insyts, linked rows, follower recounts,
+the trigger replay order (`insyter_deleted`), auth sessions/identities, the retention row and
+audit, unchanged report sums, "nothing identifying left", blockers (incl. `incomplete`),
+idempotency, grants, the column guard, the restrictive RLS (guard (b)) and the hard-delete
+refactor. 12 tests.
+
+```bash
+DENO_NO_PACKAGE_JSON=1 npx -y deno@2.1.4 test -A supabase/tests/get520_gdpr_user_deletion_test.ts
+```

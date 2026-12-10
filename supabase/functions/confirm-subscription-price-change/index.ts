@@ -1,4 +1,5 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
+import { serverSecretHeader } from '../_shared/server-secret.ts'
 
 // Subscriber-facing: respond to a pending subscription price change (§13). The
 // /my-insyts "Price change" banner calls this when the subscriber clicks Accept
@@ -54,7 +55,7 @@ async function notify(payload: Record<string, unknown>) {
   try {
     await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...serverSecretHeader() },
       body: JSON.stringify(payload),
     })
   } catch (err) {

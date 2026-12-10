@@ -1,4 +1,5 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
+import { serverSecretHeader } from '../_shared/server-secret.ts'
 
 // Creator-facing: stop offering a monthly subscription. Archives the creator's
 // Stripe Price and clears users.stripe_subscription_price_id so the offer
@@ -250,7 +251,7 @@ Deno.serve(async (req) => {
             )
           await fetch(notifyUrl, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...serverSecretHeader() },
             body: JSON.stringify({
               event: 'subscription_disabled',
               env: (Deno.env.get('SUPABASE_URL') ?? '').includes('krapqgxrqprtajatxjzd') ? 'production' : 'staging',

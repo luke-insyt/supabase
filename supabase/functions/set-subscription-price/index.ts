@@ -1,4 +1,5 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
+import { serverSecretHeader } from '../_shared/server-secret.ts'
 
 // Creator-facing: set (or change) the monthly subscription price for the
 // signed-in creator. Creates/reuses a Stripe Product for the creator and
@@ -273,7 +274,8 @@ Deno.serve(async (req) => {
         }
       }
 
-      // Fire-and-forget notice to n8n (which owns email). No-op until the
+      // Fire-and-forget notice to the email hook (n8n, then the RN server from GET-506;
+  // signed with GI_SERVER_SECRET). No-op until the
       // N8N_PRICE_CHANGE_WEBHOOK_URL secret is set (phase 5). Never fatal.
       if (affectedCount > 0) {
         const notifyUrl = Deno.env.get('N8N_PRICE_CHANGE_WEBHOOK_URL')
@@ -286,7 +288,7 @@ Deno.serve(async (req) => {
               .in('auth_user_id', ids)
             await fetch(notifyUrl, {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers: { 'Content-Type': 'application/json', ...serverSecretHeader() },
               body: JSON.stringify({
                 event: 'subscription_price_change',
                 env: (Deno.env.get('SUPABASE_URL') ?? '').includes('krapqgxrqprtajatxjzd') ? 'production' : 'staging',

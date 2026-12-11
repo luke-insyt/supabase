@@ -1,4 +1,5 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
+import { serverSecretHeader } from '../_shared/server-secret.ts'
 
 // Cron-facing: apply subscription price changes whose deadline has passed (§13).
 // Invoked daily by the n8n Schedule trigger with the service-role key as the
@@ -48,7 +49,7 @@ async function notify(payload: Record<string, unknown>) {
   try {
     await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...serverSecretHeader() },
       body: JSON.stringify(payload),
     })
   } catch (err) {

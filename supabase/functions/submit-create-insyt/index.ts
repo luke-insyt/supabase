@@ -17,6 +17,7 @@ import {
   type RulesConfirmation,
 } from './rules.ts'
 import { requestMeta, SERVER_SECRET_HEADER, type RequestMeta } from '../_shared/request-meta.ts'
+import { serverSecretHeader } from '../_shared/server-secret.ts'
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -1173,7 +1174,7 @@ async function confirmUpdate(
     try {
       await fetch(N8N_INSYT_UPDATED_WEBHOOK_URL, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-create-insyt-secret': N8N_SECRET },
+        headers: { 'Content-Type': 'application/json', 'x-create-insyt-secret': N8N_SECRET, ...serverSecretHeader() },
         body: JSON.stringify(notifyBody),
       })
     } catch (err) {

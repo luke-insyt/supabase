@@ -88,7 +88,8 @@ const N8N_SECRET           = (Deno.env.get('CREATE_INSYT_N8N_SECRET') || '').tri
 // Fire-and-forget "an insyt you bought was updated" dispatch (GET-71). New env
 // var; when unset the confirm_update path simply skips the notify fetch — the
 // insyts row + audit row are still written, buyers just aren't emailed yet.
-const N8N_INSYT_UPDATED_WEBHOOK_URL = (Deno.env.get('N8N_INSYT_UPDATED_WEBHOOK_URL') || '').trim()
+// Points at the RN server's email hook (GET-506), not n8n.
+const INSYT_UPDATED_HOOK_URL = (Deno.env.get('INSYT_UPDATED_HOOK_URL') || '').trim()
 
 const uuidRe = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/
 
@@ -1095,7 +1096,7 @@ async function updatePublished(
 
 // ─── confirm_update (GET-71) ─────────────────────────────────────────────────
 // Re-validates owner + no-op, persists + re-publishes, writes one audit row,
-// then fires the fire-and-forget insyt_updated n8n webhook to each distinct
+// then fires the fire-and-forget insyt_updated email hook to each distinct
 // buyer. Returns { sent: <number of buyers> }.
 async function confirmUpdate(
   svc: Svc,
@@ -1157,7 +1158,7 @@ async function confirmUpdate(
   // Fire-and-forget buyer-notify dispatch — never blocks the creator's save.
   // Never for a private insyt (GET-328): its only buyer is the requester, and
   // nothing about it may leave the app while private.
-  if (N8N_INSYT_UPDATED_WEBHOOK_URL && buyers.length > 0 && gate.visibility !== 'private') {
+  if (INSYT_UPDATED_HOOK_URL && buyers.length > 0 && gate.visibility !== 'private') {
     const supabaseUrl = Deno.env.get('SUPABASE_URL') || ''
     const env = supabaseUrl.includes('krapqgxrqprtajatxjzd') ? 'production' : 'staging'
     const notifyBody = {
@@ -1172,9 +1173,9 @@ async function confirmUpdate(
       buyers: buyers.map(email => ({ email })),
     }
     try {
-      await fetch(N8N_INSYT_UPDATED_WEBHOOK_URL, {
+      await fetch(INSYT_UPDATED_HOOK_URL, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-create-insyt-secret': N8N_SECRET, ...serverSecretHeader() },
+        headers: { 'Content-Type': 'application/json', ...serverSecretHeader() },
         body: JSON.stringify(notifyBody),
       })
     } catch (err) {

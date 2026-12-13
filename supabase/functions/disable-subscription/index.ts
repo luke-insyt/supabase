@@ -233,9 +233,9 @@ Deno.serve(async (req) => {
       .update({ affected_count: totalAffected })
       .eq('id', campaignId)
 
-    // ── Notify subscribers (cancel path only) — fire-and-forget to n8n ────────
+    // ── Notify subscribers (cancel path only) — fire-and-forget to the email hook ─
     if (fallback === 'cancel' && notifiedSubs.length > 0) {
-      const notifyUrl = Deno.env.get('N8N_PRICE_CHANGE_WEBHOOK_URL')
+      const notifyUrl = Deno.env.get('PRICE_CHANGE_HOOK_URL')
       if (notifyUrl) {
         try {
           const endBySub: Record<string, string | null> = {}

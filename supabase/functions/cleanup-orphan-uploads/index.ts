@@ -14,6 +14,7 @@
 //         max_delete?: number (default 500) }
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
+import { isServiceRoleAuth } from '../_shared/service-role.ts'
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -26,33 +27,13 @@ const json = (status: number, body: unknown) =>
     headers: { ...corsHeaders, 'Content-Type': 'application/json' },
   })
 
-// Accept either auth shape (both valid while the legacy keys stay enabled):
-//  - the new non-JWT secret key (sb_secret_…) — exact match against SB_SERVICE_SECRET
-//  - a legacy service_role JWT — decode + check the role claim
-// Never exact-match SB_SERVICE_SECRET: the injected env value and the
-// legacy JWT n8n holds can both be valid yet differ byte-for-byte.
-function isServiceRole(authHeader: string | null): boolean {
-  if (!authHeader) return false
-  const token = authHeader.replace(/^Bearer\s+/i, '')
-  const newSecret = Deno.env.get('SB_SERVICE_SECRET')
-  if (newSecret && token === newSecret) return true
-  const parts = token.split('.')
-  if (parts.length !== 3) return false
-  try {
-    const payload = JSON.parse(atob(parts[1].replace(/-/g, '+').replace(/_/g, '/')))
-    return payload?.role === 'service_role'
-  } catch (_) {
-    return false
-  }
-}
-
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: corsHeaders })
   }
 
   try {
-    if (!isServiceRole(req.headers.get('Authorization'))) {
+    if (!isServiceRoleAuth(req.headers.get('Authorization'))) {
       return json(403, { error: 'service role required' })
     }
 

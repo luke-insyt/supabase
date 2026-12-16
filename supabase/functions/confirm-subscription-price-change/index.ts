@@ -1,4 +1,5 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
+import { serverSecretHeader } from '../_shared/server-secret.ts'
 
 // Subscriber-facing: respond to a pending subscription price change (§13). The
 // /my-insyts "Price change" banner calls this when the subscriber clicks Accept
@@ -46,15 +47,15 @@ async function stripe(path: string, key: string, form?: URLSearchParams) {
 
 const toIso = (s?: number | null) => (s ? new Date(s * 1000).toISOString() : null)
 
-// Fire-and-forget notice to n8n (which owns email). No-op until the
-// N8N_PRICE_CHANGE_WEBHOOK_URL secret is set. Never fatal.
+// Fire-and-forget notice to the RN server's email hook (GET-506). No-op until
+// the PRICE_CHANGE_HOOK_URL secret is set. Never fatal.
 async function notify(payload: Record<string, unknown>) {
-  const url = Deno.env.get('N8N_PRICE_CHANGE_WEBHOOK_URL')
+  const url = Deno.env.get('PRICE_CHANGE_HOOK_URL')
   if (!url) return
   try {
     await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...serverSecretHeader() },
       body: JSON.stringify(payload),
     })
   } catch (err) {

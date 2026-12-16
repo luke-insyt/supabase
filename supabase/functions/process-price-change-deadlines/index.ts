@@ -1,4 +1,6 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
+import { serverSecretHeader } from '../_shared/server-secret.ts'
+import { isServiceRoleAuth } from '../_shared/service-role.ts'
 
 // Cron-facing: apply subscription price changes whose deadline has passed (§13).
 // Invoked daily by the n8n Schedule trigger with the service-role key as the
@@ -40,15 +42,15 @@ async function stripe(path: string, key: string, form?: URLSearchParams) {
 
 const toIso = (s?: number | null) => (s ? new Date(s * 1000).toISOString() : null)
 
-// Fire-and-forget notice to n8n (which owns email). No-op until the
-// N8N_PRICE_CHANGE_WEBHOOK_URL secret is set. Never fatal.
+// Fire-and-forget notice to the RN server's email hook (GET-506). No-op until
+// the PRICE_CHANGE_HOOK_URL secret is set. Never fatal.
 async function notify(payload: Record<string, unknown>) {
-  const url = Deno.env.get('N8N_PRICE_CHANGE_WEBHOOK_URL')
+  const url = Deno.env.get('PRICE_CHANGE_HOOK_URL')
   if (!url) return
   try {
     await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...serverSecretHeader() },
       body: JSON.stringify(payload),
     })
   } catch (err) {
@@ -85,28 +87,9 @@ Deno.serve(async (req) => {
 
   try {
     const serviceKey = Deno.env.get('SB_SERVICE_SECRET')!
-    // Only the service role (n8n cron) may run the sweep — it makes Stripe calls.
-    // The gateway (verify-jwt ON) already validated the token's signature, so we
-    // only need to confirm the service_role claim. A plain equality check against
-    // SB_SERVICE_SECRET is brittle: Supabase's new API-key formats mean
-    // the injected env value and the legacy service-role JWT n8n holds can both
-    // be valid yet differ byte-for-byte (that mismatch 401'd the daily sweep).
-    // Decoding (not verifying) the payload is safe because the gateway already
-    // proved authenticity; the exact-match below stays as a fallback for a
-    // non-JWT secret key.
-    const authHeader = req.headers.get('Authorization') || ''
-    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : ''
-    let isServiceRole = false
-    try {
-      const payload = JSON.parse(atob(token.split('.')[1] || ''))
-      isServiceRole = payload?.role === 'service_role'
-    } catch (_) {
-      isServiceRole = false
-    }
-    // Accept the legacy service_role JWT (decoded above) OR the new non-JWT
-    // secret key (sb_secret_…, exact match). Both valid while legacy stays on.
-    const newSecret = Deno.env.get('SB_SERVICE_SECRET') || ''
-    if (!isServiceRole && authHeader !== 'Bearer ' + serviceKey && (!newSecret || token !== newSecret)) {
+    // Only the service role may run the sweep — it makes Stripe calls. Cloud
+    // Scheduler → RN hook (GET-507) sends the injected key; n8n a legacy JWT.
+    if (!isServiceRoleAuth(req.headers.get('Authorization'))) {
       return json(401, { error: 'Unauthorized' })
     }
 

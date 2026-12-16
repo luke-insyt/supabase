@@ -1,4 +1,5 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
+import { serverSecretHeader } from '../_shared/server-secret.ts'
 
 // Creator-facing: set (or change) the monthly subscription price for the
 // signed-in creator. Creates/reuses a Stripe Product for the creator and
@@ -103,7 +104,7 @@ Deno.serve(async (req) => {
       return json(400, { error: `notice_days must be an integer between ${MIN_NOTICE_DAYS} and ${MAX_NOTICE_DAYS}` })
     }
     // Optional personal note from the creator, included in the subscriber email.
-    // Trimmed + capped; kept as plain text (n8n HTML-escapes it before sending).
+    // Trimmed + capped; kept as plain text (the email hook HTML-escapes it before sending).
     const message = payload.message == null ? '' : String(payload.message).trim().slice(0, 500)
 
     const userClient = createClient(
@@ -273,10 +274,11 @@ Deno.serve(async (req) => {
         }
       }
 
-      // Fire-and-forget notice to n8n (which owns email). No-op until the
-      // N8N_PRICE_CHANGE_WEBHOOK_URL secret is set (phase 5). Never fatal.
+      // Fire-and-forget notice to the RN server's email hook (GET-506), signed
+      // with GI_SERVER_SECRET. No-op until the PRICE_CHANGE_HOOK_URL secret is
+      // set. Never fatal.
       if (affectedCount > 0) {
-        const notifyUrl = Deno.env.get('N8N_PRICE_CHANGE_WEBHOOK_URL')
+        const notifyUrl = Deno.env.get('PRICE_CHANGE_HOOK_URL')
         if (notifyUrl) {
           try {
             const ids = (stamped ?? []).map((s) => s.subscriber_id)
@@ -286,7 +288,7 @@ Deno.serve(async (req) => {
               .in('auth_user_id', ids)
             await fetch(notifyUrl, {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers: { 'Content-Type': 'application/json', ...serverSecretHeader() },
               body: JSON.stringify({
                 event: 'subscription_price_change',
                 env: (Deno.env.get('SUPABASE_URL') ?? '').includes('krapqgxrqprtajatxjzd') ? 'production' : 'staging',

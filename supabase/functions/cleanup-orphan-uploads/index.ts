@@ -5,8 +5,9 @@
 // and no legacy insyts.thumbnail_url / video_url reference) and deletes them
 // through the Storage API.
 //
-// Invoked by the weekly n8n schedule ("GetInsyt — Orphan Upload Sweep") with
-// the service-role key. Defaults are deliberately safe: dry_run=true unless
+// Invoked weekly by Cloud Scheduler → the RN server's /api/hooks/orphan-upload-sweep
+// (GET-507) with the service-role key; only exact keys pass isServiceRoleAuth.
+// Defaults are deliberately safe: dry_run=true unless
 // the caller explicitly disables it, age floor enforced in the RPC, and a
 // per-run deletion cap.
 //

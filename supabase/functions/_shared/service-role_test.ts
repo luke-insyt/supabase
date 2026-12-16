@@ -1,4 +1,4 @@
-// GET-507 — the cron functions' service-role check.
+// GET-507 — the cron functions' service-role check: exact keys only.
 import { assertEquals } from 'https://deno.land/std@0.224.0/assert/mod.ts'
 import { isServiceRoleAuth } from './service-role.ts'
 
@@ -10,9 +10,13 @@ Deno.test('isServiceRoleAuth: the injected key (what the RN hooks send) is accep
   assertEquals(isServiceRoleAuth('Bearer sb_secret_injected', get), true)
 })
 
-Deno.test('isServiceRoleAuth: SB_SERVICE_SECRET and a service_role JWT still work (n8n)', () => {
+Deno.test('isServiceRoleAuth: SB_SERVICE_SECRET is accepted (manual run)', () => {
   assertEquals(isServiceRoleAuth('Bearer sb_secret_other', get), true)
-  assertEquals(isServiceRoleAuth(`Bearer ${jwt({ role: 'service_role' })}`, get), true)
+})
+
+Deno.test('isServiceRoleAuth: a forged service_role JWT is refused (signature never verified)', () => {
+  assertEquals(isServiceRoleAuth(`Bearer ${jwt({ role: 'service_role' })}`, get), false)
+  assertEquals(isServiceRoleAuth(`Bearer ${jwt({ role: 'service_role', iss: 'supabase' })}`, get), false)
 })
 
 Deno.test('isServiceRoleAuth: anything else is refused', () => {

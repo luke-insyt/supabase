@@ -3,9 +3,10 @@ import { serverSecretHeader } from '../_shared/server-secret.ts'
 import { isServiceRoleAuth } from '../_shared/service-role.ts'
 
 // Cron-facing: apply subscription price changes whose deadline has passed (§13).
-// Invoked daily by the n8n Schedule trigger with the service-role key as the
-// Bearer token (so the JWT gateway + the explicit check below both gate it — NOT
-// browser-callable, deploy WITHOUT --no-verify-jwt). For every row still
+// Invoked daily by Cloud Scheduler → the RN server's /api/hooks/price-change-deadlines
+// (GET-507), which sends the service-role key as the Bearer token. Deployed with
+// verify_jwt off, so the explicit isServiceRoleAuth check below (exact keys only)
+// is the gate — NOT browser-callable. For every row still
 // pending_status='pending' with pending_deadline <= now():
 //
 //   decrease            — swap the Stripe item to the lower price (auto-apply).
@@ -88,7 +89,7 @@ Deno.serve(async (req) => {
   try {
     const serviceKey = Deno.env.get('SB_SERVICE_SECRET')!
     // Only the service role may run the sweep — it makes Stripe calls. Cloud
-    // Scheduler → RN hook (GET-507) sends the injected key; n8n a legacy JWT.
+    // Scheduler → RN hook (GET-507) sends the injected key. Exact keys only.
     if (!isServiceRoleAuth(req.headers.get('Authorization'))) {
       return json(401, { error: 'Unauthorized' })
     }

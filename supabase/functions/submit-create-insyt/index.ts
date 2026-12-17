@@ -1,6 +1,6 @@
 // Handles the create-insyt-native submit/draft lifecycle: validates the
-// creator + payload, then forwards "submit" to the n8n pipeline with a
-// shared secret. See get-upload-url for the matching upload-URL issuer.
+// creator + payload, then forwards "submit" to the RN server's publish hook
+// (POST /api/hooks/publish-insyt, GET-509) signed with GI_SERVER_SECRET. See get-upload-url for the matching upload-URL issuer.
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 import { withLogging } from '../_shared/log.ts'
 import type { GiLogger } from '../_shared/log.ts'
@@ -83,8 +83,15 @@ type RulesState = {
   meta: RequestMeta
 }
 
-const N8N_CREATE_INSYT_URL = (Deno.env.get('N8N_CREATE_INSYT_URL') || '').trim()
-const N8N_SECRET           = (Deno.env.get('CREATE_INSYT_N8N_SECRET') || '').trim()
+// GET-509: the publish pipeline runs in the RN server (POST /api/hooks/publish-insyt),
+// signed with x-gi-server-secret (GI_SERVER_SECRET, already set in both envs; the hook
+// fails closed without it). Deploying this version is the cutover from n8n; rollback
+// is redeploying the previous one.
+const PUBLISH_INSYT_URL = (Deno.env.get('PUBLISH_INSYT_URL') || '').trim()
+const publishHeaders = () => ({
+  'Content-Type': 'application/json',
+  ...serverSecretHeader(),
+})
 // Fire-and-forget "an insyt you bought was updated" dispatch (GET-71). New env
 // var; when unset the confirm_update path simply skips the notify fetch — the
 // insyts row + audit row are still written, buyers just aren't emailed yet.
@@ -316,13 +323,14 @@ Deno.serve(withLogging('submit-create-insyt', corsHeaders, async (req, log) => {
     })
   }
 
-  // action === 'submit' — forward to n8n
-  if (!N8N_CREATE_INSYT_URL) {
-    return json(500, { error: 'N8N_CREATE_INSYT_URL is not configured' })
+  // action === 'submit' — forward to the publish pipeline
+  if (!PUBLISH_INSYT_URL) {
+    log.error('publish: PUBLISH_INSYT_URL is not configured')
+    return json(500, { error: 'PUBLISH_INSYT_URL is not configured', reqId: log.reqId })
   }
 
   // GET-486 B2: record the confirmation right before the content goes to the pipeline. The row
-  // doesn't exist yet, so it is keyed on correlation_id at content_rev 0. If n8n then fails,
+  // doesn't exist yet, so it is keyed on correlation_id at content_rev 0. If the publish then fails,
   // the row stays as evidence of what was confirmed; a retry records another.
   if (rules?.version && rules.confirmation) {
     const refused = await recordRulesConfirmation(svc, rules.version, {
@@ -350,34 +358,33 @@ Deno.serve(withLogging('submit-create-insyt', corsHeaders, async (req, log) => {
     tags,
   })
 
-  let n8nResp: Response
+  let publishResp: Response
   try {
-    n8nResp = await fetch(N8N_CREATE_INSYT_URL, {
+    publishResp = await fetch(PUBLISH_INSYT_URL, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-create-insyt-secret': N8N_SECRET,
-      },
+      headers: publishHeaders(),
       body: JSON.stringify(forwardBody),
     })
   } catch (err) {
-    log.error('n8n unreachable', { err: (err as Error).message })
-    return json(502, { error: `Failed to reach n8n: ${(err as Error).message}`, reqId: log.reqId })
+    log.error('publish: pipeline unreachable', { err: (err as Error).message })
+    return json(502, { error: `Failed to reach the publish pipeline: ${(err as Error).message}`, reqId: log.reqId })
   }
 
-  const n8nText = await n8nResp.text()
-  let n8nBody: unknown = n8nText
-  try { n8nBody = JSON.parse(n8nText) } catch { /* keep as text */ }
+  const publishText = await publishResp.text()
+  let publishBody: unknown = publishText
+  try { publishBody = JSON.parse(publishText) } catch { /* keep as text */ }
 
-  if (!n8nResp.ok) {
-    log.error('n8n rejected the submission', { status: n8nResp.status, detail: n8nBody })
-    return json(502, { error: 'n8n rejected the submission', detail: n8nBody, reqId: log.reqId })
+  if (!publishResp.ok) {
+    log.error('publish: pipeline rejected the submission', { status: publishResp.status, detail: publishBody })
+    return json(502, { error: 'The publish pipeline rejected the submission', detail: publishBody, reqId: log.reqId })
   }
 
+  // The `n8n` key is the response contract both create screens read
+  // (res.n8n.insyt_id); it stays although n8n is no longer in the path.
   return json(200, {
     success: true,
     correlation_id,
-    n8n: n8nBody,
+    n8n: publishBody,
   })
 }))
 
@@ -904,9 +911,9 @@ async function recordEditConfirmation(
   }
 }
 
-// Build the n8n create-insyt webhook body. Shared by `submit` (create) and the
-// edit re-publish path; `is_edit` tells n8n to re-sync the existing Webflow CMS
-// item instead of creating a new one.
+// Build the publish pipeline body (RN /api/hooks/publish-insyt). Shared by
+// `submit` (create) and the edit re-publish path; `is_edit` makes the pipeline
+// keep the row's status/is_hidden and reuse its Stripe product.
 function buildCreateForwardBody(args: {
   authUserId: string
   creatorEmail: string
@@ -1000,13 +1007,14 @@ async function persistEditAndRepublish(
     if (attErr) console.error('[submit-create-insyt] edit attachment insert failed', attErr)
   }
 
-  // Re-run publish (fire the n8n create-insyt webhook with is_edit:true). The
-  // row is already saved (source of truth, D-2); a re-sync failure is logged
-  // and surfaced as a non-blocking warning rather than losing the edit.
-  // An inquiry insyt (GET-328 private; GET-459 released too) has no CMS item or
-  // payment link to re-sync, and the pipeline would create both — the saved row
-  // is the whole edit.
-  if (N8N_CREATE_INSYT_URL && !skipsWebflowResync(stored)) {
+  // Re-run publish (the publish pipeline with is_edit:true). The row is already
+  // saved (source of truth, D-2); a re-sync failure doesn't fail the edit, but it
+  // alerts (log.error), and so does a missing PUBLISH_INSYT_URL.
+  // An inquiry insyt (GET-328 private; GET-459 released too) skips the re-sync:
+  // the saved row is the whole edit (and the pipeline refuses inquiry rows, 409).
+  if (!skipsWebflowResync(stored) && !PUBLISH_INSYT_URL) {
+    args.log.error('edit republish: PUBLISH_INSYT_URL is not configured, re-sync skipped', { insyt: stored.insyt_id })
+  } else if (!skipsWebflowResync(stored)) {
     const forwardBody = buildCreateForwardBody({
       authUserId: args.authUserId,
       creatorEmail: args.creatorEmail,
@@ -1021,16 +1029,16 @@ async function persistEditAndRepublish(
       is_edit: true,
     })
     try {
-      const resp = await fetch(N8N_CREATE_INSYT_URL, {
+      const resp = await fetch(PUBLISH_INSYT_URL, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-create-insyt-secret': N8N_SECRET },
+        headers: publishHeaders(),
         body: JSON.stringify(forwardBody),
       })
       if (!resp.ok) {
-        args.log.warn('edit republish: n8n rejected re-sync', { status: resp.status })
+        args.log.error('edit republish: pipeline rejected the re-sync', { insyt: stored.insyt_id, status: resp.status })
       }
     } catch (err) {
-      args.log.warn('edit republish: n8n unreachable', { err: (err as Error).message })
+      args.log.error('edit republish: pipeline unreachable', { insyt: stored.insyt_id, err: (err as Error).message })
     }
   }
   return { newRev }

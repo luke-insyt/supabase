@@ -351,14 +351,14 @@ Status-quo insyts in Webflow that don't have `env = "staging"` are left
 alone — that's how we avoid clobbering anything a human created in the
 Designer.
 
-### Why bypass `submit-create-insyt` + n8n for the seed
+### Why bypass `submit-create-insyt` + the publish pipeline for the seed
 
-`submit-create-insyt` forwards the payload to an n8n webhook
-(`N8N_CREATE_INSYT_URL`) which is responsible for the full publish chain:
-Stripe Product + Price creation, Stripe Payment Link creation, Webflow
-Insyts item creation, and a couple of notifications. For seeded fake data
-none of that should fire — we don't want fake Stripe products in the
-account, and we don't want notification noise on every re-seed. So:
+`submit-create-insyt` forwards the payload to the RN server's publish hook
+(`PUBLISH_INSYT_URL` → `/api/hooks/publish-insyt`, GET-509; it replaced the
+n8n create-insyt webhook), which writes the insyts row + attachments and
+creates the Stripe Product + Price. (No Webflow CMS item and no Payment Link
+any more: D-A, GET-509.) For seeded fake data none of that should fire — we
+don't want fake Stripe products in the account. So:
 
 - Seed talks to Webflow API directly for Insyts items.
 - `stripe_product_id` / `stripe_price_id` / `stripe_payment_link_url` on

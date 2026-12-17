@@ -85,6 +85,16 @@ type RulesState = {
 
 const N8N_CREATE_INSYT_URL = (Deno.env.get('N8N_CREATE_INSYT_URL') || '').trim()
 const N8N_SECRET           = (Deno.env.get('CREATE_INSYT_N8N_SECRET') || '').trim()
+// GET-509: the publish pipeline moves from n8n to the RN server
+// (POST /api/hooks/publish-insyt). Both doors get both headers: n8n checks
+// x-create-insyt-secret, the RN hook checks x-gi-server-secret (GI_SERVER_SECRET,
+// already set in both envs) and fails closed without it. So the cutover is only
+// repointing N8N_CREATE_INSYT_URL, and so is the rollback.
+const publishHeaders = () => ({
+  'Content-Type': 'application/json',
+  'x-create-insyt-secret': N8N_SECRET,
+  ...serverSecretHeader(),
+})
 // Fire-and-forget "an insyt you bought was updated" dispatch (GET-71). New env
 // var; when unset the confirm_update path simply skips the notify fetch — the
 // insyts row + audit row are still written, buyers just aren't emailed yet.
@@ -354,10 +364,7 @@ Deno.serve(withLogging('submit-create-insyt', corsHeaders, async (req, log) => {
   try {
     n8nResp = await fetch(N8N_CREATE_INSYT_URL, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-create-insyt-secret': N8N_SECRET,
-      },
+      headers: publishHeaders(),
       body: JSON.stringify(forwardBody),
     })
   } catch (err) {
@@ -1023,7 +1030,7 @@ async function persistEditAndRepublish(
     try {
       const resp = await fetch(N8N_CREATE_INSYT_URL, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-create-insyt-secret': N8N_SECRET },
+        headers: publishHeaders(),
         body: JSON.stringify(forwardBody),
       })
       if (!resp.ok) {

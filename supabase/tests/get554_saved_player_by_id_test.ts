@@ -53,10 +53,8 @@ const FIX = await read('20261218121100_get554_saved_player_by_id.sql')
 const historic = await Promise.all(HISTORIC.map(read))
 const get553 = await Promise.all(GET553.map(read))
 
-// phase 2 (20261218121000, supabase PR #79): the old unique goes, one unlinked row per name stays unique
-const PHASE2 = `
-alter table public.social_search_saved_players drop constraint social_search_saved_players_auth_user_id_area_name_key_key;
-create unique index social_search_saved_players_snapshot_one on public.social_search_saved_players (auth_user_id, area, name_key) where player_id is null;`
+// phase 2 (supabase #79): the REAL migration — the old unique goes, one unlinked row per name stays unique
+const PHASE2 = await read('20261218121000_get554_saved_players_drop_old_unique.sql')
 
 const U1 = '10000000-0000-0000-0000-000000000001'
 const PX = '30000000-0000-0000-0000-0000000000a1' // "twin name", born 2001
@@ -103,7 +101,11 @@ async function db(phase2: boolean): Promise<PGlite> {
   await pg.exec(FIX)
   await pg.exec(FIX)
   await pg.exec(SEED)
-  if (phase2) await pg.exec(PHASE2)
+  if (phase2) {
+    // re-runnable: applied twice
+    await pg.exec(PHASE2)
+    await pg.exec(PHASE2)
+  }
   return pg
 }
 
@@ -111,10 +113,12 @@ async function save(pg: PGlite, nameKey: string, row: Record<string, unknown>): 
   const r = await pg.query<{ id: string }>(`select public.saved_player_upsert_snapshot($1, 'soccer', $2, $3::jsonb) as id`, [U1, nameKey, JSON.stringify(row)])
   return r.rows[0].id
 }
+// PGlite's now() is one value per transaction, so created_at ties: rows are compared by club (unique per row
+// in every test here), never by insert order
 async function savedRows(pg: PGlite) {
   return (
     await pg.query<{ id: string; name_key: string; player_id: string | null; club: string | null; note: string | null }>(
-      `select id, name_key, player_id, club, note from public.social_search_saved_players where auth_user_id = $1 order by created_at, id`,
+      `select id, name_key, player_id, club, note from public.social_search_saved_players where auth_user_id = $1 order by club nulls first, id`,
       [U1],
     )
   ).rows
@@ -159,7 +163,7 @@ Deno.test('the unlinked classic row is taken over and LINKED only when no namesa
   const y = await save(pg, 'twin name', { playerId: PY, club: 'FC Y' })
   assert(y !== x && y !== unlinked)
   const twins = (await savedRows(pg)).filter((r) => r.name_key === 'twin name').map((r) => [r.id, r.player_id, r.club])
-  assertEquals(twins, [[x, PX, 'FC X'], [unlinked, null, 'FC Unlinked'], [y, PY, 'FC Y']])
+  assertEquals(twins, [[unlinked, null, 'FC Unlinked'], [x, PX, 'FC X'], [y, PY, 'FC Y']])
 })
 
 Deno.test('phase 1 (old unique still there): a second namesake raises 23505 namesake_saved, nothing overwritten', async () => {
@@ -189,4 +193,15 @@ Deno.test('R3: still service_role only', async () => {
   const can = async (role: string) =>
     ((await pg.query<{ ok: boolean }>(`select has_function_privilege($1, 'public.saved_player_upsert_snapshot(uuid,text,text,jsonb)', 'execute') as ok`, [role])).rows[0].ok)
   assertEquals([await can('anon'), await can('authenticated'), await can('service_role')], [false, false, true])
+})
+
+Deno.test('only the old (user, area, name_key) unique becomes namesake_saved; any other unique violation is re-raised as is', async () => {
+  const pg = await db(false)
+  // a second unique on the table (stand-in for any other constraint): its violation must not be renamed
+  await pg.exec(`create unique index saved_test_club_one on public.social_search_saved_players (auth_user_id, club)`)
+  await save(pg, 'solo kid', { playerId: PZ, club: 'FC Same' })
+  const err = await assertRejects(() => save(pg, 'twin name', { playerId: PX, club: 'FC Same' }))
+  assertEquals((err as { code?: string }).code, '23505')
+  assert(!String((err as Error).message).includes('namesake_saved'), String((err as Error).message))
+  assert(String((err as Error).message).includes('saved_test_club_one'), String((err as Error).message))
 })

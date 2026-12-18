@@ -12,7 +12,8 @@
 --      (the classic save of that name) → update it and link it to this player;
 --   3. else insert a new row linked to this player. Two namesakes are two rows: that needs phase 2
 --      (20261218121000 drops the old (user, area, name_key) unique). Before it, the insert raises
---      23505 'namesake_saved' (the server answers 409), never a wrong row.
+--      23505 'namesake_saved' (the server answers 409), never a wrong row; only that constraint is
+--      renamed so, every other unique violation is re-raised as it is.
 -- Without a playerId (the classic save) the behaviour is unchanged: exactly one linked row and no
 -- unlinked → that row; else the unlinked row; else insert (the classic .maybeSingle() lookup
 -- stays safe). The note is never touched. Returns the row id.
@@ -24,6 +25,7 @@ as $$
 declare
   v_id       uuid;
   v_link     boolean := false;
+  v_con      text;
   v_linked   uuid[];
   v_unlinked uuid;
   v_search   uuid := case when p_row ->> 'searchId' ~* '^[0-9a-f-]{36}$' then (p_row ->> 'searchId')::uuid end;
@@ -82,9 +84,25 @@ begin
             left(p_row ->> 'club', 200), left(p_row ->> 'nationality', 200), v_match, v_player)
     returning id into v_id;
   exception when unique_violation then
-    -- only reachable with a playerId before phase 2: a namesake already holds (user, area, name_key)
-    raise exception 'namesake_saved' using errcode = '23505',
-      detail = 'Another player with this name is already saved (needs the saved-players phase 2 migration).';
+    -- Only the OLD (auth_user_id, area, name_key) unique is renamed (a playerId save before phase 2: a
+    -- namesake already holds the name). Found by its columns, like 20261218121000 does: its name differs
+    -- per database. Any other unique violation is re-raised unchanged.
+    get stacked diagnostics v_con = constraint_name;
+    if exists (
+      select 1
+        from pg_constraint c
+       where c.conrelid = 'public.social_search_saved_players'::regclass
+         and c.contype = 'u'
+         and c.conname = v_con
+         and (select array_agg(a.attname::text order by a.attname)
+                from unnest(c.conkey) as k(attnum)
+                join pg_attribute a on a.attrelid = c.conrelid and a.attnum = k.attnum)
+             = array['area', 'auth_user_id', 'name_key']
+    ) then
+      raise exception 'namesake_saved' using errcode = '23505',
+        detail = 'Another player with this name is already saved (needs the saved-players phase 2 migration).';
+    end if;
+    raise;
   end;
   return v_id;
 end;

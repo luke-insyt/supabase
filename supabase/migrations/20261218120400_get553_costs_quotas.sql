@@ -125,9 +125,15 @@ create table if not exists public.search_switches (
   last_error_at timestamptz,
   last_alert_at timestamptz,
   last_test_at  timestamptz,
+  last_test_ok  boolean,
+  last_test_ok_at timestamptz,
   updated_by    text,
   updated_at    timestamptz not null default now()
 );
+
+-- re-runnable on a table created by an earlier run of this file
+alter table public.search_switches add column if not exists last_test_ok boolean;
+alter table public.search_switches add column if not exists last_test_ok_at timestamptz;
 
 alter table public.search_switches drop constraint if exists search_switches_key_check;
 alter table public.search_switches add constraint search_switches_key_check check (key in (

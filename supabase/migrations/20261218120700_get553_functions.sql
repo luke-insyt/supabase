@@ -155,6 +155,10 @@ begin
   -- 3. the matcher's fuzzy link → its survivor
   if p_link_to is not null then
     v_id := player_survivor(p_link_to);
+    -- only within the area: a link into another area (or to a removed player) is ignored
+    if v_id is not null and not exists (select 1 from players where id = v_id and area = p_area) then
+      v_id := null;
+    end if;
   end if;
 
   -- 4. an identifier already owned by a player of this area, without a birth-year veto
@@ -310,6 +314,7 @@ set search_path = public
 as $$
 declare
   v_lock     uuid[];
+  v_more     uuid[];
   v_in       uuid[];
   v_out      uuid[];
   v_urls     text[];
@@ -335,8 +340,18 @@ begin
           select player_survivor(u) from unnest(coalesce(p_player_ids, '{}')) u) s
    where x is not null;
   perform 1 from players where id = any(v_lock) order by id for no key update;
+  -- a merge that committed between resolving and locking moves a survivor: lock the new one too
+  -- (bounded; whatever still moves after that is reported back as `dropped`)
+  for i in 1..3 loop
+    select coalesce(array_agg(distinct s order by s), '{}') into v_more
+      from (select player_survivor(u) as s from unnest(coalesce(p_player_ids, '{}')) u) m
+     where s is not null and not (s = any(v_lock));
+    exit when cardinality(v_more) = 0;
+    perform 1 from players where id = any(v_more) order by id for no key update;
+    v_lock := array(select distinct x from unnest(v_lock || v_more) x order by x);
+  end loop;
 
-  -- input id → the live (locked) player; removed players drop out here
+  -- input id → the live (locked) player; removed players drop out here (reported as `dropped`)
   select coalesce(array_agg(u), '{}'), coalesce(array_agg(s), '{}') into v_in, v_out
     from (select u, player_survivor(u) as s from unnest(coalesce(p_player_ids, '{}')) u) m
    where s = any(v_lock);
@@ -547,7 +562,9 @@ begin
   perform player_refresh_summary(v_lock);
 
   return jsonb_build_object('players', cardinality(v_in), 'posts', n_posts, 'links', n_links, 'facts', n_facts,
-                            'identifiers', n_idents, 'candidates', n_cands, 'metrics', n_metrics);
+                            'identifiers', n_idents, 'candidates', n_cands, 'metrics', n_metrics,
+                            'dropped', to_jsonb(array(select distinct u from unnest(coalesce(p_player_ids, '{}')) u
+                                                       where u is not null and not (u = any(v_in)) order by u)));
 end;
 $$;
 
@@ -757,7 +774,8 @@ begin
 
   -- 4. the pointer (and any older duplicates of the duplicate), counts, summary
   update players set merged_into = v_into, updated_at = now() where merged_into = p_from;
-  update players set merged_into = v_into, updated_at = now() where id = p_from;
+  update players set merged_into = v_into, merged_at = now(), merged_by = left(nullif(btrim(p_by), ''), 320), updated_at = now()
+   where id = p_from;
   update players
      set sightings = (select count(*) from player_sightings where player_id = v_into), updated_at = now()
    where id = v_into;
@@ -802,10 +820,11 @@ begin
   select array_agg(id order by id) into v_ids from tree;
   perform 1 from players where id = any(v_ids) order by id for update;
 
-  -- 2. their posts, locked in id order (a parallel batch linking one of them waits, or we wait)
+  -- 2. their posts, locked in URL order — the order player_persist_batch upserts them in, so a
+  --    parallel batch sharing ≥ 2 of these posts waits instead of deadlocking (40P01)
   select coalesce(array_agg(distinct post_id order by post_id), '{}') into v_posts
     from player_post_links where player_id = any(v_ids);
-  perform 1 from player_posts where id = any(v_posts) order by id for update;
+  perform 1 from player_posts where id = any(v_posts) order by url for update;
 
   -- 3. tombstones: the person, each other name a duplicate carried, every profile id
   insert into player_removals (area_id, name_key, birth_year, reason, requested_at, removed_by)
@@ -831,7 +850,7 @@ begin
    where i.player_id = any(v_ids) and f.source_kind = i.kind and f.source_id = i.value;
   delete from fact_eval_cases where player_id = any(v_ids);
   delete from fact_eval_cases e using players p
-   where p.id = any(v_ids) and e.player_id is null and e.area_id = p.area and e.player_name ilike p.display_name;
+   where p.id = any(v_ids) and e.player_id is null and e.area_id = p.area and lower(e.player_name) = lower(p.display_name);
   delete from player_identifier_candidates c using player_identifiers i
    where i.player_id = any(v_ids) and c.kind = i.kind and c.value = i.value;
   delete from player_sightings where player_id = any(v_ids);
@@ -1117,6 +1136,46 @@ begin
 end;
 $$;
 
+-- An edit is a NEW version (S7-AC7b): compare-and-set on p_base_version, bump the version and
+-- write that version's items in one transaction. Raises:
+--   GS409 'setup_version_conflict' — p_base_version is not the current version (someone saved
+--         in between): the route answers 409 and the client reloads;
+--   P0002 'setup not found'        — no live setup of this user with that id;
+--   23505 (search_setups_name_one) — the new name clashes with another live setup of the user.
+-- p_name null = keep the name. p_items: same shape and checks as search_setup_create.
+-- Returns the new version.
+create or replace function public.search_setup_update(p_auth_user_id uuid, p_id uuid, p_base_version integer,
+                                                      p_name text default null, p_items jsonb default '[]')
+returns integer
+language plpgsql
+set search_path = public
+as $$
+declare
+  v_version integer;
+begin
+  if p_auth_user_id is null or p_id is null or p_base_version is null then
+    raise exception 'user, setup and base version are required' using errcode = '22004';
+  end if;
+  if not exists (select 1 from search_setups where id = p_id and auth_user_id = p_auth_user_id and deleted_at is null) then
+    raise exception 'setup not found' using errcode = 'P0002';
+  end if;
+  update search_setups
+     set version = version + 1,
+         name = coalesce(btrim(p_name), name),
+         updated_at = now()
+   where id = p_id and auth_user_id = p_auth_user_id and deleted_at is null and version = p_base_version
+  returning version into v_version;
+  if v_version is null then
+    raise exception 'setup_version_conflict' using errcode = 'GS409',
+      hint = 'The setup was saved elsewhere; reload it and try again.';
+  end if;
+  insert into search_setup_items (setup_id, version, field, op, value, platform, sort_order)
+  select p_id, v_version, e.val ->> 'field', e.val ->> 'op', e.val ->> 'value', nullif(e.val ->> 'platform', ''), e.ord - 1
+    from jsonb_array_elements(coalesce(p_items, '[]')) with ordinality as e (val, ord);
+  return v_version;
+end;
+$$;
+
 -- ============================================================================
 -- 11. Classic save across the saved-players change (feature.md §1.3; S5-AC4)
 -- ============================================================================
@@ -1208,6 +1267,7 @@ revoke execute on function public.social_search_feedback_upsert(text, uuid, text
 revoke execute on function public.player_fact_set_state(uuid, text, text) from public, anon, authenticated;
 revoke execute on function public.social_discovery_persist_claim(integer) from public, anon, authenticated;
 revoke execute on function public.search_setup_create(uuid, text, text, jsonb) from public, anon, authenticated;
+revoke execute on function public.search_setup_update(uuid, uuid, integer, text, jsonb) from public, anon, authenticated;
 revoke execute on function public.saved_player_upsert_snapshot(uuid, text, text, jsonb) from public, anon, authenticated;
 
 grant execute on function public.player_survivor(uuid) to service_role;
@@ -1226,4 +1286,5 @@ grant execute on function public.social_search_feedback_upsert(text, uuid, text,
 grant execute on function public.player_fact_set_state(uuid, text, text) to service_role;
 grant execute on function public.social_discovery_persist_claim(integer) to service_role;
 grant execute on function public.search_setup_create(uuid, text, text, jsonb) to service_role;
+grant execute on function public.search_setup_update(uuid, uuid, integer, text, jsonb) to service_role;
 grant execute on function public.saved_player_upsert_snapshot(uuid, text, text, jsonb) to service_role;

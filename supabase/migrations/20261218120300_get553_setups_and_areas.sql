@@ -393,9 +393,14 @@ begin
   -- GET-553: the discovery package. NULL = keep the stored rows; an array/object replaces them whole.
   if p_default_setup is not null then
     delete from area_default_setup_items where area_id = p_id;
+    -- a repeated item is kept once (first wins): no 23505 on the unique index
     insert into area_default_setup_items (area_id, field, value, platform, sort_order)
-    select p_id, e.val ->> 'field', e.val ->> 'value', nullif(e.val ->> 'platform', ''), e.ord - 1
-      from jsonb_array_elements(p_default_setup) with ordinality as e (val, ord);
+    select p_id, d.field, d.value, d.platform, d.ord - 1
+      from (select distinct on (e.val ->> 'field', coalesce(nullif(e.val ->> 'platform', ''), ''), e.val ->> 'value')
+                   e.val ->> 'field' as field, e.val ->> 'value' as value, nullif(e.val ->> 'platform', '') as platform, e.ord
+              from jsonb_array_elements(p_default_setup) with ordinality as e (val, ord)
+             order by e.val ->> 'field', coalesce(nullif(e.val ->> 'platform', ''), ''), e.val ->> 'value', e.ord) d
+     order by d.ord;
   end if;
 
   if p_locks is not null then
@@ -408,21 +413,30 @@ begin
   -- weights cascade with their focus
   if p_foci is not null then
     delete from area_focuses where area_id = p_id;
+    -- a repeated focus id is kept once (first wins)
     insert into area_focuses (area_id, focus_id, name, description, posts_from_months, is_default, sort_order)
-    select p_id, e.val ->> 'id', e.val ->> 'name', nullif(e.val ->> 'description', ''),
-           (e.val ->> 'postsFromMonths')::smallint, coalesce((e.val ->> 'isDefault')::boolean, false), e.ord - 1
-      from jsonb_array_elements(p_foci) with ordinality as e (val, ord);
+    select p_id, f.val ->> 'id', f.val ->> 'name', nullif(f.val ->> 'description', ''),
+           (f.val ->> 'postsFromMonths')::smallint, coalesce((f.val ->> 'isDefault')::boolean, false), f.ord - 1
+      from (select distinct on (e.val ->> 'id') e.val, e.ord
+              from jsonb_array_elements(p_foci) with ordinality as e (val, ord)
+             order by e.val ->> 'id', e.ord) f
+     order by f.ord;
     insert into area_focus_weights (area_id, focus_id, signal, weight)
-    select p_id, e.val ->> 'id', w.key, (w.value #>> '{}')::smallint
-      from jsonb_array_elements(p_foci) as e (val)
-     cross join lateral jsonb_each(coalesce(e.val -> 'weights', '{}'::jsonb)) as w;
+    select p_id, f.val ->> 'id', w.key, (w.value #>> '{}')::smallint
+      from (select distinct on (e.val ->> 'id') e.val
+              from jsonb_array_elements(p_foci) with ordinality as e (val, ord)
+             order by e.val ->> 'id', e.ord) f
+     cross join lateral jsonb_each(coalesce(f.val -> 'weights', '{}'::jsonb)) as w;
   end if;
 
   if p_blocked is not null then
     delete from area_blocked_accounts where area_id = p_id;
     insert into area_blocked_accounts (area_id, platform, handle, note)
-    select p_id, e.val ->> 'platform', lower(ltrim(e.val ->> 'handle', '@')), nullif(e.val ->> 'note', '')
-      from jsonb_array_elements(p_blocked) as e (val);
+    -- handles compare without case or a leading @: "@Foo" and "foo" are one row (first wins)
+    select distinct on (e.val ->> 'platform', lower(ltrim(btrim(e.val ->> 'handle'), '@')))
+           p_id, e.val ->> 'platform', lower(ltrim(btrim(e.val ->> 'handle'), '@')), nullif(e.val ->> 'note', '')
+      from jsonb_array_elements(p_blocked) with ordinality as e (val, ord)
+     order by e.val ->> 'platform', lower(ltrim(btrim(e.val ->> 'handle'), '@')), e.ord;
   end if;
 
   if p_signal_lists is not null then
@@ -436,9 +450,12 @@ begin
   if p_priors is not null then
     delete from area_criterion_priors where area_id = p_id;
     insert into area_criterion_priors (area_id, criterion, region, stated_per_10, basis_posts)
-    select p_id, e.val ->> 'criterion', coalesce(e.val ->> 'region', ''), (e.val ->> 'statedPer10')::numeric,
+    -- one prior per (criterion, region): a repeat is kept once (first wins)
+    select distinct on (e.val ->> 'criterion', coalesce(e.val ->> 'region', ''))
+           p_id, e.val ->> 'criterion', coalesce(e.val ->> 'region', ''), (e.val ->> 'statedPer10')::numeric,
            (e.val ->> 'basisPosts')::integer
-      from jsonb_array_elements(p_priors) as e (val);
+      from jsonb_array_elements(p_priors) with ordinality as e (val, ord)
+     order by e.val ->> 'criterion', coalesce(e.val ->> 'region', ''), e.ord;
   end if;
 
   return v;

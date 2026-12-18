@@ -46,3 +46,12 @@ create index if not exists player_removal_identifiers_removal_idx on public.play
 alter table public.player_removals enable row level security;
 alter table public.player_removal_identifiers enable row level security;
 revoke all on table public.player_removals, public.player_removal_identifiers from anon, authenticated;
+
+-- ============================================================================
+-- players.merged_at / merged_by: who folded a duplicate in (player_merge's p_by), for the audit
+-- ============================================================================
+alter table public.players add column if not exists merged_at timestamptz;
+alter table public.players add column if not exists merged_by text;
+alter table public.players drop constraint if exists players_merged_by_len;
+alter table public.players add constraint players_merged_by_len
+  check (merged_by is null or char_length(merged_by) between 1 and 320);

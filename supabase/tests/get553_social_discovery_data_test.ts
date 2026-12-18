@@ -166,7 +166,7 @@ const NEW_FUNCTIONS = [
   'quota_reserve(text,date,numeric,numeric)', 'quota_settle(text,date,numeric,numeric)', 'ig_hashtag_reserve(text,integer)',
   'social_search_feedback_upsert(text,uuid,text,uuid,uuid,uuid,uuid,uuid,text,integer)',
   'player_fact_set_state(uuid,text,text)', 'social_discovery_persist_claim(integer)',
-  'search_setup_create(uuid,text,text,jsonb)', 'saved_player_upsert_snapshot(uuid,text,text,jsonb)',
+  'search_setup_create(uuid,text,text,jsonb)', 'search_setup_update(uuid,uuid,integer,text,jsonb)', 'saved_player_upsert_snapshot(uuid,text,text,jsonb)',
   'social_search_save_area(text,integer,text,text[],text,jsonb,jsonb,jsonb,text,text[],jsonb,jsonb,jsonb,jsonb,jsonb,text,integer,jsonb,jsonb,jsonb,jsonb,jsonb,jsonb)',
   'player_facts_prune()', 'soft_delete_user(uuid,uuid,date,text)',
 ]
@@ -181,7 +181,7 @@ const createOrGet = (pg: PGlite, area: string, key: string, opts: { by?: number;
   ])
 
 const batch = (pg: PGlite, run: string, ids: string[], b: Record<string, unknown[]>) =>
-  val<Record<string, number>>(
+  val<Record<string, number | string[]> & { dropped: string[] }>(
     pg,
     `select public.player_persist_batch($1, $2, 'soccer', $3::uuid[], $4::jsonb, $5::jsonb, $6::jsonb, $7::jsonb, $8::jsonb, $9::jsonb)`,
     [S1, run, ids, ...['posts', 'links', 'facts', 'identifiers', 'candidates', 'metrics'].map((k) => JSON.stringify(b[k] ?? []))],
@@ -205,6 +205,8 @@ Deno.test('re-runnable: every GET-553 migration applies a second time without er
   for (const sql of get553) await pg.exec(sql)
   assertEquals(await val<boolean>(pg, `select enabled from public.search_switches where key = 'worker_persist'`), false)
   assertEquals(await val<boolean>(pg, `select enabled from public.search_switches where key = 'instagram_api'`), false)
+  // the banner keys on the last successful test (nullable until one ran)
+  assertEquals(await one(pg, `select last_test_ok, last_test_ok_at from public.search_switches where key = 'instagram_api'`), { last_test_ok: null, last_test_ok_at: null })
 })
 
 Deno.test('R3: new tables RLS on, no policies, no anon/authenticated privilege; functions service_role only', async () => {
@@ -348,6 +350,10 @@ Deno.test('player_create_or_get: name, identifier under another name, link_to su
   // link_to a merged player → its survivor
   await pg.query(`update public.players set merged_into = $1 where id = $2`, [a.player_id, c.player_id])
   assertEquals((await createOrGet(pg, 'soccer', 'other key', { linkTo: c.player_id! })).player_id, a.player_id)
+  // link_to a player of another area is ignored: a new player in this area
+  const vb = (await createOrGet(pg, 'volleyball', 'vb only')).player_id!
+  const crossLink = await createOrGet(pg, 'soccer', 'cross link', { linkTo: vb })
+  assert(crossLink.created && crossLink.player_id !== vb)
   // bad values are left empty, never raised
   const d = await one<Got>(pg, `select * from public.player_create_or_get('soccer', 'odd one', 'Odd One', 3000, null, null, null, null, 'weak', null, null, null)`)
   assertEquals(await one(pg, `select birth_year, foot from public.players where id = $1`, [d.player_id]), { birth_year: null, foot: null })
@@ -402,7 +408,7 @@ Deno.test('player_persist_batch: dedupe in one batch, skipped values, contact 18
   const candidates = [{ playerId: kid, kind: 'instagram', value: 'young.kid', url: YT, score: 7 }]
   const input = { posts, links, facts, metrics, identifiers, candidates }
   const r1 = await batch(pg, RUN1, [kid, adult], input)
-  assertEquals(r1, { players: 2, posts: 2, links: 3, facts: 4, identifiers: 1, candidates: 1, metrics: 2 })
+  assertEquals(r1, { players: 2, posts: 2, links: 3, facts: 4, identifiers: 1, candidates: 1, metrics: 2, dropped: [] })
   const yt = await one<{ title: string; views: number; likes: number; author_kind: string; published_at: string | null }>(
     pg, `select title, views::int, likes::int, author_kind, published_at from public.player_posts where url = $1`, [YT])
   assertEquals(yt, { title: 'dup in batch', views: 150, likes: null as unknown as number, author_kind: 'unknown', published_at: null })
@@ -532,6 +538,8 @@ Deno.test('player_merge: survivor gets the union with every clash resolved (S4-A
   await pg.query(`select public.social_search_feedback_upsert('fact_report', $1, null, null, null, $2, $3, null, null, -1)`, [U2, dup, fDup])
   // fit votes by the same user and search on both
   await pg.query(`select public.social_search_feedback_upsert('fit', $1, null, $2, null, $3, null, null, null, -1)`, [U1, S1, into])
+  // PGlite's clock can repeat within a millisecond: make "the dup's vote is newer" explicit
+  await pg.query(`update public.social_search_reviews set updated_at = updated_at - interval '1 minute' where target_kind = 'fit' and target_id = $1`, [into])
   await pg.query(`select public.social_search_feedback_upsert('fit', $1, null, $2, null, $3, null, null, null, 1)`, [U1, S1, dup])
   // an insyt on both, saved by the same user on both, monthly rows on both
   await pg.query(`select public.player_insyts_link($1, $2::jsonb)`, [S1, JSON.stringify([{ player_id: into, insyt_id: 'ins-1' }, { player_id: dup, insyt_id: 'ins-1' }, { playerId: dup, insytId: 'ins-2' }])])
@@ -545,6 +553,7 @@ Deno.test('player_merge: survivor gets the union with every clash resolved (S4-A
   assertEquals(await val<boolean>(pg, `select public.player_merge($1, $2, 'admin')`, [dup, into]), true)
 
   assertEquals(await val<string>(pg, `select merged_into::text from public.players where id = $1`, [dup]), into)
+  assertEquals(await val<string>(pg, `select merged_by from public.players where id = $1 and merged_at is not null`, [dup]), 'admin')
   assertEquals(await val(pg, `select sightings from public.players where id = $1`, [into]), 1)
   assertEquals(await rows(pg, `select p.url, l.role from public.player_post_links l join public.player_posts p on p.id = l.post_id where l.player_id = $1 order by p.url`, [into]), [
     { url: own.url, role: 'subject' },
@@ -605,8 +614,9 @@ Deno.test('player_remove: tombstones, data gone, shared post kept, re-insert blo
   // they can't come back, by name or by account; a batch skips their account
   assertEquals((await createOrGet(pg, 'soccer', 'remove me')).blocked, true)
   assertEquals((await createOrGet(pg, 'soccer', 'new name', { ids: ['instagram:removeme'] })).blocked, true)
-  const r = await batch(pg, RUN2, [other], { identifiers: [{ playerId: other, kind: 'instagram', value: 'removeme' }] })
+  const r = await batch(pg, RUN2, [other, gone], { identifiers: [{ playerId: other, kind: 'instagram', value: 'removeme' }] })
   assertEquals(r.identifiers, 0)
+  assertEquals(r.dropped, [gone]) // a removed player drops out of a batch and is reported
   assertEquals(await val<boolean>(pg, `select public.player_remove(gen_random_uuid(), 'x', now(), 'a') is null`), true)
 })
 
@@ -639,6 +649,21 @@ Deno.test('setups: name unique per user across areas, cap 20 (S1-AC5, S7-AC8)', 
   await assertRejects(() => pg.query(`select public.search_setup_create($1, 'volleyball', 'WINGERS', '[]')`, [U1]), Error, 'search_setups_name_one')
   // a bad item (account without a platform) rolls the create back
   await assertRejects(() => pg.query(`select public.search_setup_create($1, 'soccer', 'Bad', '[{"field":"accounts","op":"add","value":"x"}]')`, [U1]), Error, 'search_setup_items_shape')
+  // an edit is a compare-and-set new version; a stale base is a conflict (GS409)
+  const v2items = JSON.stringify([{ field: 'focus', op: 'set', value: 'most-results' }])
+  assertEquals(await val<number>(pg, `select public.search_setup_update($1, $2, 1, 'Wide men', $3::jsonb)`, [U1, id, v2items]), 2)
+  assertEquals(await one(pg, `select name, version from public.search_setups where id = $1`, [id]), { name: 'Wide men', version: 2 })
+  assertEquals(await val(pg, `select count(*)::int from public.search_setup_items where setup_id = $1 and version = 2`, [id]), 1)
+  assertEquals(await val(pg, `select count(*)::int from public.search_setup_items where setup_id = $1 and version = 1`, [id]), 2)
+  const stale = await pg.query(`select public.search_setup_update($1, $2, 1, null, '[]')`, [U1, id]).then(() => null, (e: { code?: string; message: string }) => e)
+  assertEquals([stale?.code, stale?.message], ['GS409', 'setup_version_conflict'])
+  await assertRejects(() => pg.query(`select public.search_setup_update($1, $2, 2, null, '[{"field":"accounts","op":"add","value":"x"}]')`, [U1, id]), Error, 'search_setup_items_shape')
+  assertEquals(await val(pg, `select version from public.search_setups where id = $1`, [id]), 2) // rolled back
+  await assertRejects(() => pg.query(`select public.search_setup_update($1, $2, 2, null, '[]')`, [U2, id]), Error, 'setup not found')
+  const other = await val<string>(pg, `select public.search_setup_create($1, 'soccer', 'Strikers', '[]')`, [U1])
+  await assertRejects(() => pg.query(`select public.search_setup_update($1, $2, 1, 'WIDE MEN', '[]')`, [U1, other]), Error, 'search_setups_name_one')
+  await pg.query(`update public.search_setups set deleted_at = now() where id = $1`, [other])
+  await pg.query(`update public.search_setups set name = 'Wingers' where id = $1`, [id])
   for (let i = 1; i < 20; i++) await pg.query(`select public.search_setup_create($1, 'soccer', $2, '[]')`, [U1, `Setup ${i}`])
   await assertRejects(() => pg.query(`select public.search_setup_create($1, 'soccer', 'One too many', '[]')`, [U1]), Error, 'setup_limit')
   // a deleted setup frees its slot and its name
@@ -674,12 +699,13 @@ Deno.test('social_search_save_area: the old call shape keeps working; new argume
     `select public.social_search_save_area('hockey', 1, 'Hockey', '{term}', '', '[]', '[]', '{}', 'admin', null, null, null, null, null, null,
        'discovery', 120, $1::jsonb, $2::jsonb, $3::jsonb, $4::jsonb, $5::jsonb, $6::jsonb)`,
     [
-      JSON.stringify([{ field: 'platforms', value: 'youtube' }, { field: 'accounts', value: 'nhl', platform: 'x' }]),
+      // repeats (an item, a handle in another case/with @, a (criterion, region)) are kept once, never a 23505
+      JSON.stringify([{ field: 'platforms', value: 'youtube' }, { field: 'accounts', value: 'nhl', platform: 'x' }, { field: 'platforms', value: 'youtube' }]),
       JSON.stringify({ focus: true }),
       JSON.stringify(foci),
-      JSON.stringify([{ platform: 'x', handle: '@SpamBot' }]),
+      JSON.stringify([{ platform: 'x', handle: '@SpamBot' }, { platform: 'x', handle: 'spambot' }]),
       JSON.stringify({ academies: ['Ajax', 'Ajax'], underscouted_regions: ['West Africa'] }),
-      JSON.stringify([{ criterion: 'position', statedPer10: 6.5, basisPosts: 733 }]),
+      JSON.stringify([{ criterion: 'position', statedPer10: 6.5, basisPosts: 733 }, { criterion: 'position', statedPer10: 1, basisPosts: 1 }]),
     ],
   )
   assertEquals(v2, 2)

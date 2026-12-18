@@ -13,7 +13,8 @@
 //   - S5-AC8: the classic rows and every CHECK value of today still pass (facts, reviews, searches,
 //     the classic saved-player upsert on (auth_user_id, area, name_key));
 //   - S5-AC4: the backfill links exactly-one-match rows only; saved_player_upsert_snapshot keeps one
-//     row on a classic re-save of a backfilled player, in phase 1 and after phase 2's index change;
+//     row on a classic re-save of a backfilled player, in phase 1 and after phase 2 (the real
+//     20261218121000 migration, applied twice);
 //   - player_create_or_get (name, identifier under another name, link_to → survivor, birth veto,
 //     removal tombstones), player_persist_batch (duplicate keys in one batch, skipped bad values,
 //     contact only 18+, idempotent re-run, one metric row per run, summary rules S5-AC2/S4-AC8),
@@ -68,6 +69,8 @@ const GET553 = [
 ]
 const historic = await Promise.all(HISTORIC.map(read))
 const get553 = await Promise.all(GET553.map(read))
+// phase 2 of saved players (ships after the B0 server is live): applied inside the S5-AC4 test only
+const PHASE2 = await read('20261218121000_get554_saved_players_drop_old_unique.sql')
 
 const U1 = '10000000-0000-0000-0000-000000000001'
 const U2 = '10000000-0000-0000-0000-000000000002'
@@ -321,15 +324,41 @@ Deno.test('S5-AC4: backfill links exactly-one matches; classic upsert and the sn
   // a first save inserts
   const fresh1 = await val<string>(pg, `select public.saved_player_upsert_snapshot($1, 'soccer', 'new kid', '{"name":"New Kid"}'::jsonb)`, [U3])
   assert(fresh1)
-  // phase 2 (GET-554): the old unique goes, the partial snapshot index comes — the RPC still keeps one row
-  await pg.exec(`
-    alter table public.social_search_saved_players drop constraint social_search_saved_players_auth_user_id_area_name_key_key;
-    create unique index social_search_saved_players_snapshot_one on public.social_search_saved_players (auth_user_id, area, name_key) where player_id is null;`)
+  // phase 2 (GET-554): the REAL migration, twice (re-runnable) — the old unique goes (found by its
+  // columns: its name differs per database), the partial snapshot index comes; the RPC still keeps one row
+  // staging's constraint carries the column's old name (sport): mimic it, the migration must still find it
+  await pg.exec(`alter table public.social_search_saved_players rename constraint social_search_saved_players_auth_user_id_area_name_key_key
+    to social_search_saved_players_auth_user_id_sport_name_key_key`)
+  for (let i = 0; i < 2; i++) await pg.exec(PHASE2)
+  assertEquals(
+    await val(pg, `select count(*)::int from pg_constraint where conrelid = 'public.social_search_saved_players'::regclass and contype = 'u'`),
+    0,
+  )
+  assertEquals(await val<string>(pg, `select indexdef from pg_indexes where indexname = 'social_search_saved_players_snapshot_one'`),
+    'CREATE UNIQUE INDEX social_search_saved_players_snapshot_one ON public.social_search_saved_players USING btree (auth_user_id, area, name_key) WHERE (player_id IS NULL)')
   assertEquals(await resave(), linkedId)
   assertEquals(await val(pg, `select count(*)::int from public.social_search_saved_players where auth_user_id = $1 and name_key = 'max muster'`, [U1]), 1)
   // the unlinked "twin name" row is updated in place
   const twin = await val<string>(pg, `select id from public.social_search_saved_players where auth_user_id = $1 and name_key = 'twin name'`, [U1])
   assertEquals(await val<string>(pg, `select public.saved_player_upsert_snapshot($1, 'soccer', 'twin name', '{"name":"Twin Name"}'::jsonb)`, [U1]), twin)
+  // phase 2 lets a user save BOTH namesakes by players.id (one linked row each) next to the unlinked snapshot…
+  for (const p of [PB1, PB2]) {
+    await pg.query(
+      `insert into public.social_search_saved_players (auth_user_id, area, name, name_key, player_id) values ($1, 'soccer', 'Twin Name', 'twin name', $2)`,
+      [U1, p],
+    )
+  }
+  assertEquals(await val(pg, `select count(*)::int from public.social_search_saved_players where auth_user_id = $1 and name_key = 'twin name'`, [U1]), 3)
+  // …but never a second unlinked snapshot for the same (user, area, name_key)
+  await assertRejects(() =>
+    pg.query(`insert into public.social_search_saved_players (auth_user_id, area, name, name_key) values ($1, 'soccer', 'Twin Name', 'twin name')`, [U1]),
+  )
+  // and the RPC, with two linked rows + the unlinked one, refreshes the unlinked one (no new row)
+  assertEquals(await val<string>(pg, `select public.saved_player_upsert_snapshot($1, 'soccer', 'twin name', '{"name":"Twin Name","club":"X"}'::jsonb)`, [U1]), twin)
+  assertEquals(await val(pg, `select count(*)::int from public.social_search_saved_players where auth_user_id = $1 and name_key = 'twin name'`, [U1]), 3)
+  // a first save after phase 2 still inserts exactly one row, and a re-save finds it
+  const fresh2 = await val<string>(pg, `select public.saved_player_upsert_snapshot($1, 'soccer', 'later kid', '{"name":"Later Kid"}'::jsonb)`, [U3])
+  assertEquals(await val<string>(pg, `select public.saved_player_upsert_snapshot($1, 'soccer', 'later kid', '{"name":"Later Kid"}'::jsonb)`, [U3]), fresh2)
 })
 
 Deno.test('player_create_or_get: name, identifier under another name, link_to survivor, birth veto, removal', async () => {

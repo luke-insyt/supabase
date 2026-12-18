@@ -250,3 +250,18 @@ refactor. 12 tests.
 ```bash
 DENO_NO_PACKAGE_JSON=1 npx -y deno@2.1.4 test -A supabase/tests/get520_gdpr_user_deletion_test.ts
 ```
+
+## get553_social_discovery_data_test.ts — GET-553: social discovery data model
+
+Replays the earlier migrations the GET-553 files touch over a stand-in, seeds classic rows,
+applies the nine `20261218120000…120800_get553_*.sql` files **twice** (re-runnable) and checks:
+R3 (RLS on, no policies, no anon/authenticated table or function grants), R5 (no jsonb
+columns), today's CHECK values still accepted (S5-AC8), the saved-players backfill + classic
+upsert + snapshot RPC, and the functions (create_or_get, persist_batch, refresh_summary,
+feedback hold/release, merge, remove + tombstones, quotas/hashtags, setups, persist claim,
+save_area, prune). 16 tests. PGlite is one connection: lock behaviour under real concurrency is
+covered by the native `server/src/data/*.staging.test.ts` (`npm run test:staging`).
+
+```bash
+DENO_NO_PACKAGE_JSON=1 npx -y deno@2.1.4 test -A supabase/tests/get553_social_discovery_data_test.ts
+```

@@ -7,12 +7,13 @@
 --                                    post gives the number — "—", never 0),
 --   followers_end                  = Σ over the player's own accounts on that platform of the last
 --                                    account_metric_checks row of the month.
--- Months rebuilt per call: the recent ones (this month and the p_recent_months before it), any month that has
--- checks but no monthly row yet (the first run, a late check), and every month about to fold. A rebuilt month is
--- replaced as a whole (delete + insert), so a re-run writes the same rows (idempotent).
--- Fold: checks of months older than 24 months (counted from the start of this month) are deleted AFTER their
--- months are rebuilt, so their history stays in player_social_monthly. Folded months are never rebuilt again
--- (they have no checks left); a merge (player_merge) sums them into the survivor.
+-- Months rebuilt per call: the recent ones (this month and the p_recent_months before it) and any month that has
+-- checks but no monthly row yet (the first run, a late check, a month about to fold that was never rolled). A
+-- rebuilt month is replaced as a whole (delete + insert), so a re-run writes the same rows (idempotent).
+-- Fold: checks of months older than 24 months (counted from the start of this month) are deleted AFTER the
+-- rebuild above, so their history stays in player_social_monthly. A month older than 24 months that already has
+-- monthly rows is NEVER rebuilt: those rows may hold history a merge (player_merge) summed into a survivor, which
+-- the remaining checks can no longer reproduce.
 -- Merged players (merged_into set) get no new rows: their posts and accounts belong to the survivor.
 --
 -- Additive: one function and two indexes. Invoker rights, search_path pinned, EXECUTE for service_role only (R3).
@@ -45,7 +46,7 @@ begin
       select date_trunc('month', checked_at at time zone 'UTC')::date from account_metric_checks
     ) s
    where s.m <= v_this
-     and (s.m >= v_recent or s.m < v_fold
+     and ((s.m >= v_recent and s.m >= v_fold)
           or not exists (select 1 from player_social_monthly x where x.month = s.m));
 
   if cardinality(v_months) > 0 then

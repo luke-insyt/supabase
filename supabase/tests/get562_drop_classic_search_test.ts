@@ -4,6 +4,8 @@
 // (requirements S15-AC1/AC2, feature OP-11):
 //   - the four classic tables and social_search_areas.follow_up_instructions are gone;
 //   - every historic brief cost is a search_cost_items row (kind 'brief', the cheap model, same cost + user price, date);
+//   - every clarify round that never became a search is a cost item (kind 'understand', same cost + user price,
+//     date; a user gone → null; no user price → cost × 2); a used round adds nothing (its search row has it);
 //   - the 'clarify' prompt rows are deleted; the other prompts stay;
 //   - social_search_save_area keeps its 23-argument call shape: an older server's call with follow-up text,
 //     questions, channels and a clarify prompt still saves (and the clarify prompt is skipped); service_role only;
@@ -105,6 +107,9 @@ async function db() {
       values ('${U1}', '${S1}', 'brief', 0.0123, 0.0246, '2026-11-26T10:00:00Z');
     insert into public.social_search_clarify_rounds (id, search_id, auth_user_id, user_email, query)
       values (gen_random_uuid(), '${S1}', '${U1}', 'a@x.co', 'left backs');
+    insert into public.social_search_clarify_rounds (id, search_id, auth_user_id, user_email, query, cost_usd, user_price_usd, created_at)
+      values (gen_random_uuid(), null, '${U1}', 'a@x.co', 'a striker', 0.0040, 0.0080, '2026-12-01T09:00:00Z'),
+             (gen_random_uuid(), null, null, 'gone@x.co', 'a keeper', 0.0030, null, '2026-12-02T09:00:00Z');
     insert into public.social_search_budgets (auth_user_id, user_email, daily_budget_usd) values ('${U1}', 'a@x.co', 10);
   `)
   assertEquals((await q(pg, `select count(*)::int as n from public.social_search_area_questions`))[0].n, 1, 'seeded the old way')
@@ -128,9 +133,20 @@ Deno.test('kept: searches, budgets, the area and its prompts; the brief cost bec
   assertEquals((await q(pg, `select count(*)::int as n from public.social_searches`))[0].n, 1)
   assertEquals((await q(pg, `select daily_budget_usd::float as d from public.social_search_budgets`))[0].d, 10)
   const items = await q(pg, `select auth_user_id::text as u, search_id::text as s, kind, source, units::float as units,
-    cost_usd::float as cost, user_price_usd::float as price, is_benchmark, created_at::text as at from public.search_cost_items`)
+    cost_usd::float as cost, user_price_usd::float as price, is_benchmark, created_at::text as at from public.search_cost_items where kind = 'brief'`)
   assertEquals(items.length, 1, 'the second run found no old table and copied nothing')
   assertEquals(items[0], { u: U1, s: S1, kind: 'brief', source: 'model:claude-haiku-5-5', units: 1, cost: 0.0123, price: 0.0246, is_benchmark: false, at: '2026-11-26 10:00:00+00' })
+})
+
+Deno.test('history of spend: unused clarify rounds became understand cost items (once); a used round added nothing', async () => {
+  const items = await q(pg, `select auth_user_id::text as u, search_id::text as s, kind, source, units::float as units,
+    cost_usd::float as cost, user_price_usd::float as price, is_benchmark, created_at::text as at
+    from public.search_cost_items where kind = 'understand' order by created_at`)
+  assertEquals(items, [
+    { u: U1, s: null, kind: 'understand', source: 'model:clarify-round', units: 1, cost: 0.004, price: 0.008, is_benchmark: false, at: '2026-12-01 09:00:00+00' },
+    { u: null, s: null, kind: 'understand', source: 'model:clarify-round', units: 1, cost: 0.003, price: 0.006, is_benchmark: false, at: '2026-12-02 09:00:00+00' },
+  ])
+  assertEquals((await q(pg, `select count(*)::int as n from public.search_cost_items`))[0].n, 3, 'brief + 2 unused rounds')
 })
 
 Deno.test('OP-11: the clarify prompt rows are deleted; the others stay', async () => {

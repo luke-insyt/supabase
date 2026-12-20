@@ -12,7 +12,10 @@
 --
 -- Before the drop:
 --   1. the 48 historic brief costs move into search_cost_items (kind 'brief', the cheap model), so the
---      admin search detail keeps its "Profile briefs" line and the history of spend stays whole;
+--      admin search detail keeps its "Profile briefs" line; and the clarify rounds that never became a search
+--      (search_id null — a used round's cost is already in its search's row) move in as kind 'understand'
+--      (the discovery step that replaced them; source 'model:clarify-round', the model a round used was not
+--      stored). Together they keep the history of spend whole (budget days, admin totals);
 --   2. social_search_save_area keeps its exact 23-argument signature (an older server can still call it
 --      during the rollout) but ignores p_follow_up, p_questions and p_channels and skips a 'clarify' prompt;
 --   3. soft_delete_user loses its clarify-rounds email update (that table is gone); body otherwise the
@@ -35,6 +38,24 @@ begin
              coalesce(e.user_price_usd, round(coalesce(e.cost_usd, 0) * 2, 4)), false, e.created_at
         from public.social_search_extra_costs e
        where e.kind = 'brief'
+    $q$;
+  end if;
+end
+$$;
+
+-- 1b. Unused clarify rounds → cost items (only while the old table still exists)
+do $$
+begin
+  if to_regclass('public.social_search_clarify_rounds') is not null then
+    execute $q$
+      insert into public.search_cost_items
+        (auth_user_id, search_id, kind, source, units, unit_price_usd, cost_usd, user_price_usd, is_benchmark, created_at)
+      select (select u.id from auth.users u where u.id = c.auth_user_id),
+             null,
+             'understand', 'model:clarify-round', 1, coalesce(c.cost_usd, 0), coalesce(c.cost_usd, 0),
+             coalesce(c.user_price_usd, round(coalesce(c.cost_usd, 0) * 2, 4)), false, c.created_at
+        from public.social_search_clarify_rounds c
+       where c.search_id is null
     $q$;
   end if;
 end

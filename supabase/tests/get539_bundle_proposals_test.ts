@@ -13,7 +13,9 @@
 // set-null, attachments cascade), versioning, the freeze, slots and caps, the status triggers,
 // accept refusing a bundle, the checkout lock / release, bundle_settle (inserted, duplicate,
 // orphaned, the three mode maps), the rules confirmations, the widened purchase indexes and the
-// privileges; plus outline compatibility and that the file re-runs.
+// privileges; plus outline compatibility and that the file re-runs. Hardening: update_bundle_lines
+// (atomic replace, one version bump), the checkout lock on every requester / Insyter path and its
+// §5.2 exemptions, and the read-time rule (bundle_line_read_time).
 //
 // Run (from the supabase repo root):
 //   DENO_NO_PACKAGE_JSON=1 deno test -A supabase/tests/get539_bundle_proposals_test.ts
@@ -213,13 +215,13 @@ function fx(pg: PGlite) {
       [requester, o.status ?? 'open', o.wanted === undefined ? 3 : o.wanted, o.mode ?? 'exclusive'],
     )).id
   // A private bundle draft, as the edge fn's bundle mode writes it.
-  const draft = async (owner: string, inq: string | null, o: { abstract?: string; title?: string } = {}) =>
+  const draft = async (owner: string, inq: string | null, o: { abstract?: string; title?: string; readTime?: number | null } = {}) =>
     (await one<{ id: string }>(
       pg,
       `insert into public.insyts (title, abstract, body_html, read_time_min, price_eur, status, is_hidden, visibility,
                                   creator_email, creator_auth_user_id, bundle_inquiry_id, thumbnail_url)
-       values ($1, $2, '<p>body</p>', 4, 0, 'draft', true, 'private', $3, $4, $5, 'drafts/path.jpg') returning id`,
-      [o.title ?? 'A player', o.abstract ?? 'The Preview.', emails.get(owner) ?? null, owner, inq],
+       values ($1, $2, '<p>body</p>', $6, 0, 'draft', true, 'private', $3, $4, $5, 'drafts/path.jpg') returning id`,
+      [o.title ?? 'A player', o.abstract ?? 'The Preview.', emails.get(owner) ?? null, owner, inq, o.readTime === undefined ? 4 : o.readTime],
     )).id
   type Line = { insyt_uuid: string; price_cents: number; public_price_cents?: number }
   const submit = async (inq: string, who: string, lines: Line[], rules: unknown = RULES, message = 'Three ready reports.') =>
@@ -270,7 +272,22 @@ function fx(pg: PGlite) {
       [session, pid, o.buyer ?? null, JSON.stringify(paid), JSON.stringify(thumbs), o.paidAt ?? null],
     )).r
   }
-  return { pg, user, insyter, inquiry, draft, submit, bundle, outline, prop, ins, txt, inq, lines, lock, release, settle }
+  // update_bundle_lines: lines null = leave them; message null = unchanged.
+  const edit = async (
+    pid: string,
+    who: string,
+    lines: Line[] | null,
+    o: { message?: string | null; rules?: unknown; attach?: { id: string | null } } = {},
+  ) =>
+    (await one<{ r: Res }>(
+      pg,
+      `select public.update_bundle_lines($1, $2, $3::jsonb, $4, $5::jsonb, '203.0.113.9', 'Insyter/1.0', $6, $7) as r`,
+      [
+        pid, who, lines === null ? null : JSON.stringify(lines), o.message ?? null,
+        o.rules === null ? null : JSON.stringify(o.rules ?? RULES), o.attach !== undefined, o.attach?.id ?? null,
+      ],
+    )).r
+  return { pg, user, insyter, inquiry, draft, submit, bundle, outline, prop, ins, txt, inq, lines, lock, release, settle, edit }
 }
 
 // ── Uniqueness ──────────────────────────────────────────────────────────────
@@ -847,6 +864,256 @@ Deno.test('submit_bundle_proposal: line refusals (not a bundle draft, blank Prev
   assertEquals(await reason([{ insyt_uuid: mine, price_cents: 1000 }]), 'ok')
 })
 
+// ── update_bundle_lines (the PATCH's one transaction) ───────────────────────
+
+Deno.test('update_bundle_lines: message + price change + add + remove in one write, ONE version bump; added insyt confirmed', async () => {
+  const f = await db()
+  const req = await f.user('req@x.test')
+  const ana = await f.insyter('ana')
+  const q = await f.inquiry(req, { wanted: 5 })
+  const b = await f.bundle(q, ana, 2) // 2 × 1000
+  const added = await f.draft(ana, q)
+  const before = await f.prop(b.pid)
+  const confirmations = async () =>
+    (await f.pg.query<Row>(`select insyt_row_id, context, ip::text ip, user_agent from public.insyt_rules_confirmations
+                            where insyt_row_id = $1`, [added])).rows
+
+  const r = await f.edit(b.pid, ana, [
+    { insyt_uuid: added, price_cents: 3000 },     // added, first
+    { insyt_uuid: b.ids[0], price_cents: 2500 },  // kept, new price and position
+  ], { message: 'Updated message' })              // b.ids[1] removed
+  assertEquals(r.result, 'ok', JSON.stringify(r))
+  const after = await f.prop(b.pid)
+  assertEquals([after.abstract, after.price_cents, after.version, after.lines_rev],
+    ['Updated message', 5500, (before.version as number) + 1, (before.lines_rev as number) + 1], 'one bump for the whole edit')
+  assertEquals((await f.lines(b.pid)).map((l) => [l.insyt_uuid, l.position, l.price_cents]), [[added, 0, 3000], [b.ids[0], 1, 2500]])
+  assertEquals((r.lines as Row[]).length, 2)
+  assertEquals([(await f.ins(added)).inquiry_proposal_id, (await f.ins(b.ids[1])).inquiry_proposal_id], [b.pid, null], 'listed / unlisted')
+  const c = await confirmations()
+  assertEquals(c.map((x) => [x.context, x.user_agent]), [['delivery', 'Insyter/1.0']], 'only the added insyt, with the request meta')
+
+  // A no-op save writes nothing and bumps nothing.
+  const same = await f.edit(b.pid, ana, [{ insyt_uuid: added, price_cents: 3000 }, { insyt_uuid: b.ids[0], price_cents: 2500 }], { message: 'Updated message' })
+  assertEquals([same.result, (await f.prop(b.pid)).version], ['ok', after.version])
+  // Message only (lines null): one bump, lines untouched, no rules needed.
+  assertEquals((await f.edit(b.pid, ana, null, { message: 'Again', rules: null })).result, 'ok')
+  assertEquals([(await f.prop(b.pid)).abstract, (await f.prop(b.pid)).version, (await f.lines(b.pid)).length], ['Again', (after.version as number) + 1, 2])
+
+  // Every line replaced (none kept): never drops to 0 on the way.
+  const [n1, n2] = [await f.draft(ana, q), await f.draft(ana, q)]
+  const all = await f.edit(b.pid, ana, [{ insyt_uuid: n1, price_cents: 1000 }, { insyt_uuid: n2, price_cents: 1000 }])
+  assertEquals(all.result, 'ok', JSON.stringify(all))
+  assertEquals((await f.lines(b.pid)).map((l) => l.insyt_uuid), [n1, n2])
+  assertEquals([(await f.prop(b.pid)).price_cents, (await f.prop(b.pid)).version], [2000, (after.version as number) + 2])
+})
+
+Deno.test('update_bundle_lines: a refusal halfway leaves NOTHING written (lines, price, version, message, listings)', async () => {
+  const f = await db()
+  const req = await f.user('req@x.test')
+  const [ana, bo] = [await f.insyter('ana'), await f.insyter('bo')]
+  const q = await f.inquiry(req, { wanted: 10 })
+  const b = await f.bundle(q, ana, 2)
+  const ok = await f.draft(ana, q)
+  const elsewhere = await f.bundle(q, ana, 1) // its insyt is on another pending bundle
+  const noReadTime = await f.draft(ana, q, { readTime: null })
+  const snapshot = async () => {
+    const p = await f.prop(b.pid)
+    return {
+      p: [p.abstract, p.price_cents, p.version, p.lines_rev],
+      lines: (await f.lines(b.pid)).map((l) => [l.insyt_uuid, l.position, l.price_cents]),
+      listed: [(await f.ins(b.ids[0])).inquiry_proposal_id, (await f.ins(b.ids[1])).inquiry_proposal_id, (await f.ins(ok)).inquiry_proposal_id],
+      confirmations: (await one<{ n: number }>(f.pg, `select count(*)::int n from public.insyt_rules_confirmations`)).n,
+    }
+  }
+  const s0 = await snapshot()
+
+  // The new line that fails comes after one that succeeds, a price change and a removal.
+  const listed = await rejects(f.pg.query(
+    `select public.update_bundle_lines($1, $2, $3::jsonb, 'Changed', $4::jsonb)`,
+    [b.pid, ana, JSON.stringify([
+      { insyt_uuid: b.ids[0], price_cents: 9900 },
+      { insyt_uuid: ok, price_cents: 1000 },
+      { insyt_uuid: elsewhere.ids[0], price_cents: 1000 },
+    ]), JSON.stringify(RULES)],
+  ))
+  assertEquals([listed.code, listed.message], ['P0001', 'bundle_line_listed'])
+  assertEquals(await snapshot(), s0)
+
+  const rt = await rejects(f.pg.query(
+    `select public.update_bundle_lines($1, $2, $3::jsonb, 'Changed', $4::jsonb)`,
+    [b.pid, ana, JSON.stringify([{ insyt_uuid: ok, price_cents: 1000 }, { insyt_uuid: noReadTime, price_cents: 1000 }]), JSON.stringify(RULES)],
+  ))
+  assertEquals([rt.code, rt.message], ['P0001', 'bundle_line_read_time'])
+  assertEquals(await snapshot(), s0)
+
+  // Clean refusals, before any write.
+  const lines = [{ insyt_uuid: b.ids[0], price_cents: 1000 }, { insyt_uuid: ok, price_cents: 1000 }]
+  const need = await f.edit(b.pid, ana, lines, { message: 'Changed', rules: null })
+  assertEquals([need.result, need.current_version], ['rules_confirmation_required', 'v1.0'])
+  assertEquals((await f.edit(b.pid, ana, lines, { rules: { version: 'v0.9', ticks: TICKS } })).result, 'rules_changed')
+  assertEquals((await f.edit(b.pid, ana, lines, { rules: { version: 'v1.0', ticks: TICKS.slice(1) } })).result, 'rules_ticks_invalid')
+  assertEquals((await f.edit(b.pid, ana, [])).result, 'lines_empty')
+  const dup = await f.edit(b.pid, ana, [{ insyt_uuid: ok, price_cents: 1000 }, { insyt_uuid: ok, price_cents: 2000 }])
+  assertEquals([dup.result, dup.reason, dup.insyt_uuid], ['line_invalid', 'duplicate', ok])
+  assertEquals(await snapshot(), s0)
+  // Only kept lines → no rules needed (nothing added).
+  assertEquals((await f.edit(b.pid, ana, [{ insyt_uuid: b.ids[0], price_cents: 1000 }], { rules: null })).result, 'ok')
+
+  // Someone else's bundle → not_found; max lines = remaining slots.
+  assertEquals((await f.edit(b.pid, bo, null, { message: 'x' })).result, 'not_found')
+  const small = await f.inquiry(req, { wanted: 1 })
+  const sb = await f.bundle(small, ana, 1)
+  const too = await f.edit(sb.pid, ana, [{ insyt_uuid: sb.ids[0], price_cents: 1000 }, { insyt_uuid: await f.draft(ana, small), price_cents: 1000 }])
+  assertEquals([too.result, too.max], ['too_many_lines', 1])
+})
+
+Deno.test('update_bundle_lines: locked → checkout_in_progress, decided → bundle_not_editable; the attachment rides the same write', async () => {
+  const f = await db()
+  const req = await f.user('req@x.test')
+  const ana = await f.insyter('ana')
+  const q = await f.inquiry(req, { wanted: 5 })
+  const b = await f.bundle(q, ana, 1)
+  const v = (await f.prop(b.pid)).version as number
+  const call = (pid: string) =>
+    f.pg.query(`select public.update_bundle_lines($1, $2, null, 'Edited', null)`, [pid, ana])
+
+  assertEquals((await f.lock(b.pid, req, v)).result, 'ok')
+  assertEquals((await rejects(call(b.pid))).message, 'checkout_in_progress')
+  assertEquals((await f.prop(b.pid)).abstract, 'Three ready reports.')
+  assertEquals((await f.release(b.pid, null)).result, 'ok')
+
+  // Attach one of the Insyter's own published insyts, with the message, in one bump.
+  const pub = (await one<{ id: string }>(f.pg,
+    `insert into public.insyts (title, abstract, price_eur, status, visibility, creator_auth_user_id, creator_email, insyt_id)
+     values ('Pub', 'a', 500, 'live', 'public', $1, 'x@x.test', 'pub-1') returning id`, [ana])).id
+  const att = await f.edit(b.pid, ana, null, { message: 'With a sample', attach: { id: pub } })
+  assertEquals(att.result, 'ok', JSON.stringify(att))
+  assertEquals([(await f.prop(b.pid)).attached_insyt_id, (await f.prop(b.pid)).version], [pub, v + 1])
+  assertEquals((await f.edit(b.pid, ana, null, { attach: { id: null } })).result, 'ok')
+  assertEquals((await f.prop(b.pid)).attached_insyt_id, null, 'detached')
+
+  await f.pg.query(`update public.inquiry_proposals set status = 'withdrawn' where id = $1`, [b.pid])
+  assertEquals((await rejects(call(b.pid))).message, 'bundle_not_editable')
+  const p = await f.outline(q, ana)
+  assertEquals((await rejects(call(p))).message, 'bundle_not_editable', 'an outline proposal')
+})
+
+// ── The checkout lock on every path (§5.2) ──────────────────────────────────
+
+Deno.test('lock: the requester\'s decline / cancel / unpublish / archive / close and the Insyter\'s withdraw / edit raise checkout_in_progress', async () => {
+  const f = await db()
+  const req = await f.user('req@x.test')
+  const [ana, bo] = [await f.insyter('ana'), await f.insyter('bo')]
+  const q = await f.inquiry(req, { wanted: 5 })
+  const b = await f.bundle(q, ana, 1)
+  const pending = await f.outline(q, bo)
+  // An accepted, overdue outline proposal the requester could cancel.
+  const overdue = await f.outline(q, bo)
+  await one(f.pg, `select public.accept_inquiry_proposal($1, $2, $3)`, [overdue, req, (await f.prop(overdue)).version])
+  await f.pg.query(`update public.inquiry_proposals set deliver_by = current_date - 1 where id = $1`, [overdue])
+  assertEquals((await f.lock(b.pid, req, (await f.prop(b.pid)).version as number)).result, 'ok')
+  await f.pg.query(`update public.inquiry_proposals set checkout_session_id = 'cs_open' where id = $1`, [b.pid])
+
+  const refused = async (label: string, sql: string, params: unknown[]) => {
+    const e = await rejects(f.pg.query(sql, params))
+    assertEquals([e.code, e.message], ['P0001', 'checkout_in_progress'], label)
+  }
+  await refused('decline another proposal', `select public.decline_inquiry_proposal($1, $2, 'no')`, [pending, req])
+  await refused('decline the locked bundle', `select public.decline_inquiry_proposal($1, $2)`, [b.pid, req])
+  await refused('requester cancel (overdue)', `select public.cancel_inquiry_proposal($1, $2, null)`, [overdue, req])
+  await refused('unpublish', `update public.inquiries set status = 'unpublished' where id = $1`, [q])
+  await refused('archive', `update public.inquiries set status = 'archived' where id = $1`, [q])
+  await refused('close by requester', `select public.inquiry_close_by_requester($1, $2)`, [q, req])
+  await refused('Insyter withdraw', `update public.inquiry_proposals set status = 'withdrawn' where id = $1`, [b.pid])
+  await refused('declined, any writer', `update public.inquiry_proposals set status = 'declined' where id = $1`, [b.pid])
+  await refused('Insyter message edit', `update public.inquiry_proposals set abstract = 'sneaky' where id = $1`, [b.pid])
+  await refused('price', `update public.inquiry_proposals set price_cents = 100 where id = $1`, [b.pid])
+
+  assertEquals([(await f.inq(q)).status, (await f.inq(q)).closed_by_requester_at], ['in_progress', null])
+  assertEquals([(await f.prop(b.pid)).status, (await f.prop(pending)).status, (await f.prop(overdue)).status], ['submitted', 'submitted', 'accepted'])
+
+  // Not content: still writable while locked (the requester opening it, the route's session id).
+  await f.pg.query(`update public.inquiry_proposals set owner_seen_at = now(), checkout_session_id = 'cs_open' where id = $1`, [b.pid])
+
+  // The lock expires → every one of them goes through again.
+  await f.pg.query(`update public.inquiry_proposals set checkout_locked_until = now() - interval '1 minute' where id = $1`, [b.pid])
+  assertEquals((await one<{ r: Res }>(f.pg, `select public.decline_inquiry_proposal($1, $2, 'no') as r`, [pending, req])).r.result, 'ok')
+  assertEquals((await one<{ r: Res }>(f.pg, `select public.cancel_inquiry_proposal($1, $2, null) as r`, [overdue, req])).r.result, 'ok')
+  await f.pg.query(`update public.inquiry_proposals set abstract = 'Edited after' where id = $1`, [b.pid])
+  await f.pg.query(`update public.inquiries set status = 'unpublished' where id = $1`, [q])
+})
+
+Deno.test('lock exemptions: settle completing the inquiry, release, admin takedown + system cancel, account deletion', async () => {
+  const f = await db()
+  const req = await f.user('req@x.test')
+  const [ana, bo] = [await f.insyter('ana'), await f.insyter('bo')]
+  const lockIt = async (pid: string, session: string) => {
+    assertEquals((await f.lock(pid, req, (await f.prop(pid)).version as number)).result, 'ok')
+    await f.pg.query(`update public.inquiry_proposals set checkout_session_id = $2 where id = $1`, [pid, session])
+  }
+
+  // bundle_settle on a locked bundle; its reevaluate completes the inquiry while ANOTHER bundle
+  // is still locked (the automatic completion is not the requester's close).
+  const q1 = await f.inquiry(req, { wanted: 1 })
+  const a = await f.bundle(q1, ana, 1)
+  const other = await f.bundle(q1, bo, 1)
+  await lockIt(a.pid, 'cs_a')
+  await lockIt(other.pid, 'cs_other')
+  assertEquals((await f.settle(a.pid, 'cs_a')).result, 'inserted')
+  assertEquals([(await f.prop(a.pid)).status, (await f.inq(q1)).status], ['delivered', 'completed'])
+  assertEquals((await f.prop(other.pid)).status, 'submitted', 'still locked: skipped')
+  // …and its release (the session expired) cancels it.
+  assertEquals((await f.release(other.pid, 'cs_other')).result, 'ok')
+  assertEquals((await f.prop(other.pid)).status, 'cancelled')
+
+  // Admin takedown: the moderated_at + unpublished write, then the system cancel of the locked bundle.
+  const q2 = await f.inquiry(req, { wanted: 3 })
+  const t = await f.bundle(q2, ana, 1)
+  await lockIt(t.pid, 'cs_t')
+  await f.pg.query(`update public.inquiries set status = 'unpublished', moderated_at = now() where id = $1`, [q2])
+  assertEquals((await one<{ r: Res }>(f.pg, `select public.cancel_inquiry_proposal($1, null, 'moderation') as r`, [t.pid])).r.result, 'ok')
+  assertEquals([(await f.inq(q2)).status, (await f.prop(t.pid)).status], ['unpublished', 'cancelled'])
+
+  // Account deletion (the RN path: public.users deleted → retire): archived, the locked bundle cancelled.
+  const q3 = await f.inquiry(req, { wanted: 3 })
+  const d = await f.bundle(q3, ana, 1)
+  await lockIt(d.pid, 'cs_d')
+  // The exemption covers the retire's own write only: a status write right after it, in the
+  // same transaction, is guarded again (the whole transaction rolls back).
+  const leak = await rejects(f.pg.exec(`do $$ begin
+    perform public.inquiry_retire_for_deleted_requester('${q3}');
+    update public.inquiries set status = 'unpublished' where id = '${q3}';
+  end $$;`))
+  assertEquals(leak.message, 'checkout_in_progress')
+  assertEquals((await f.inq(q3)).status, 'open')
+  await f.pg.query(`delete from public.users where auth_user_id = $1`, [req])
+  assertEquals([(await f.inq(q3)).status, (await f.inq(q3)).title], ['archived', '[deleted]'])
+  assertEquals([(await f.prop(d.pid)).status, (await f.prop(d.pid)).cancel_reason], ['cancelled', 'requester_deleted'])
+  assertEquals((await f.inq(q2)).status, 'archived', 'the taken-down inquiry too, its cancelled bundle\'s session still open')
+})
+
+Deno.test('read time: a listed insyt needs read_time_min > 0 (bundle_line_read_time), at submit and on a raw insert', async () => {
+  const f = await db()
+  const req = await f.user('req@x.test')
+  const ana = await f.insyter('ana')
+  const q = await f.inquiry(req, { wanted: 5 })
+  for (const readTime of [null, 0, -3]) {
+    const id = await f.draft(ana, q, { readTime })
+    const e = await rejects(f.pg.query(
+      `select public.submit_bundle_proposal($1, $2, 'msg', $3::jsonb, $4::jsonb, $5)`,
+      [q, ana, JSON.stringify([{ insyt_uuid: id, price_cents: 1000 }]), JSON.stringify(RULES), DAILY_CAP],
+    ))
+    assertEquals([e.code, e.message], ['P0001', 'bundle_line_read_time'], String(readTime))
+  }
+  assertEquals((await one<{ n: number }>(f.pg, `select count(*)::int n from public.inquiry_proposals`)).n, 0, 'the submit rolled back whole')
+  const b = await f.bundle(q, ana, 1)
+  const raw = await rejects(f.pg.query(`insert into public.inquiry_proposal_lines (proposal_id, insyt_uuid, price_cents) values ($1, $2, 1000)`,
+    [b.pid, await f.draft(ana, q, { readTime: null })]))
+  assertEquals(raw.message, 'bundle_line_read_time')
+  // Set → listable.
+  assertEquals((await f.submit(q, ana, [{ insyt_uuid: await f.draft(ana, q, { readTime: 1 }), price_cents: 1000 }])).result, 'ok')
+})
+
 // ── purchases indexes ───────────────────────────────────────────────────────
 
 Deno.test('indexes: two N-row sessions coexist; a single-insyt duplicate is still refused by both', async () => {
@@ -890,6 +1157,9 @@ Deno.test('privileges: RPCs service_role only; the lines table and the recreated
     (await one<{ r: boolean }>(f.pg, `select has_table_privilege($1, $2, 'select') as r`, [role, t])).r
   for (const sig of [
     'public.submit_bundle_proposal(uuid, uuid, text, jsonb, jsonb, integer, uuid, text, text, text)',
+    'public.update_bundle_lines(uuid, uuid, jsonb, text, jsonb, text, text, boolean, uuid)',
+    'public.decline_inquiry_proposal(uuid, uuid, text)',
+    'public.cancel_inquiry_proposal(uuid, uuid, text)',
     'public.bundle_checkout_lock(uuid, uuid, integer)',
     'public.bundle_checkout_release(uuid, text)',
     'public.bundle_settle(text, uuid, text, uuid, boolean, jsonb, jsonb, jsonb, timestamptz)',
@@ -905,6 +1175,8 @@ Deno.test('privileges: RPCs service_role only; the lines table and the recreated
     'public.inquiry_proposal_lines_guard()', 'public.inquiry_proposal_lines_sync()', 'public.insyts_proposal_kind_sync()',
     'public.insyts_bundle_freeze()', 'public.insyt_attachments_bundle_freeze()', 'public.insyts_bundle_version()',
     'public.inquiry_proposals_bundle_status()', 'public.inquiries_bundle_drafts_release()', 'public.creator_own_sales()',
+    'public.inquiries_bundle_checkout_guard()', 'public.inquiry_bundle_checkout_open(uuid)',
+    'public.inquiry_retire_for_deleted_requester(uuid)',
   ]) {
     assertEquals([await fn('anon', sig), await fn('authenticated', sig)], [false, false], sig)
   }

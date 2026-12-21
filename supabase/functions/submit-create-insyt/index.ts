@@ -1,11 +1,24 @@
 // Handles the create-insyt-native submit/draft lifecycle: validates the
 // creator + payload, then forwards "submit" to the RN server's publish hook
 // (POST /api/hooks/publish-insyt, GET-509) signed with GI_SERVER_SECRET. See get-upload-url for the matching upload-URL issuer.
-import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
+import { createClient, type SupabaseClient } from 'https://esm.sh/@supabase/supabase-js@2'
 import { withLogging } from '../_shared/log.ts'
 import type { GiLogger } from '../_shared/log.ts'
 import { inquiryPrice, isPriceLocked, loadOwnProposal, privateEditFields, publishPrivate, skipsWebflowResync, type InquiryProposal } from './inquiry.ts'
 import { agreementRefusal, needsAgreementCheck } from './agreement.ts'
+import {
+  bundleInquiryRefusal,
+  bundleSubmitRefusal,
+  discardRefusal,
+  freezeRefusal,
+  generalDrafts,
+  isFuture,
+  inquiryMode,
+  loadDraftById,
+  ownsRow,
+  planBundleAction,
+  type BundleContext,
+} from './bundle.ts'
 import {
   contentChanged,
   currentRulesVersion,
@@ -69,6 +82,7 @@ type Payload = {
   pdfs?: Attachment[]
   message?: string         // confirm_update: creator's optional note to buyers (GET-71)
   inquiry_proposal_id?: string  // GET-328: delivering against an accepted inquiry proposal
+  bundle_inquiry_id?: string    // GET-539: save_draft creates a private bundle draft for this inquiry
   // GET-486 B2: the five Content & Image Rules ticks (see rules.ts)
   rules_confirmation?: unknown
   // GET-486 B2: the user's IP / UA, trusted only with a valid x-gi-server-secret (request-meta.ts)
@@ -97,6 +111,12 @@ const publishHeaders = () => ({
 // insyts row + audit row are still written, buyers just aren't emailed yet.
 // Points at the RN server's email hook (GET-506), not n8n.
 const INSYT_UPDATED_HOOK_URL = (Deno.env.get('INSYT_UPDATED_HOOK_URL') || '').trim()
+
+// Untyped schema (the generated types aren't in this repo), as in inquiry.ts. Not
+// ReturnType<typeof createClient>: with current supabase-js typings that resolves to a never-row
+// schema and fails `deno check`.
+// deno-lint-ignore no-explicit-any
+type AnySvc = SupabaseClient<any>
 
 const uuidRe = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/
 
@@ -144,6 +164,13 @@ Deno.serve(withLogging('submit-create-insyt', corsHeaders, async (req, log) => {
 
   const action = payload.action || 'submit'
 
+  // GET-539: a bundle insyt is published by the requester's payment, never by a submit. First,
+  // before the agreement / rules checks and the tag resolution, so nothing is written.
+  if (action === 'submit') {
+    const refused = await bundleSubmitRefusal(svc, payload, authUserId)
+    if (refused) return json(refused.status, refused.body)
+  }
+
   // GET-357: a new publish needs the current Creator Agreement (see agreement.ts).
   // Before tag resolution, so a refused submit writes nothing.
   if (needsAgreementCheck(action, payload)) {
@@ -174,6 +201,12 @@ Deno.serve(withLogging('submit-create-insyt', corsHeaders, async (req, log) => {
   if (action === 'load_draft') {
     const pid = String(payload.inquiry_proposal_id || '').trim()
     if (pid) return await loadInquiryDraft(svc, creatorEmail, pid, authUserId)
+    // GET-539: one draft by id (the owner's), e.g. a bundle draft from the inquiry panel.
+    const id = String(payload.insyt_id || '').trim()
+    if (id) {
+      const res = await loadDraftById(svc, id, authUserId, creatorEmail)
+      return json(res.status, res.body)
+    }
     return await loadDraft(svc, creatorEmail)
   }
 
@@ -254,8 +287,37 @@ Deno.serve(withLogging('submit-create-insyt', corsHeaders, async (req, log) => {
   // the proposal must be the caller's, the price is the proposal's (S5-AC4) —
   // or €0 for good once an open-mode insyt is released (GET-459 §5, S5-AC5) —
   // and a private insyt never reaches n8n (see inquiry.ts).
-  const inquiry = await resolveInquiry(svc, action, payload, authUserId)
-  if (inquiry && 'error' in inquiry) return json(inquiry.status, { error: inquiry.error })
+  const resolved = await resolveInquiry(svc, action, payload, authUserId, creatorEmail)
+  if (resolved && 'error' in resolved) return json(resolved.status, { error: resolved.error })
+
+  // ── Bundle insyts (GET-539, bundle.ts) ───────────────────────────────────
+  // Never priced by the proposal (its price is the bundle total; the line holds the insyt's).
+  if (resolved && 'bundle' in resolved) {
+    const plan = planBundleAction(action, resolved, payload, new Date())
+    if (!plan.ok) return json(plan.refusal.status, plan.refusal.body)
+    if (plan.kind === 'save_draft') {
+      const closed = await bundleInquiryRefusal(svc, plan.inquiryId, authUserId, new Date())
+      if (closed) return json(closed.status, closed.body)
+      return await saveDraft(svc, {
+        authUserId,
+        creatorEmail,
+        correlation_id,
+        payload,
+        tags,
+        insyt_id: payload.insyt_id,
+        inquiry: null,
+        bundleFields: plan.fields,
+      })
+    }
+    payload.price_cents = plan.price.price_cents
+    payload.is_free = plan.price.is_free
+    const editArgs = { authUserId, creatorEmail, correlation_id, payload, tags, userRow, log, rules }
+    return action === 'update_published'
+      ? await updatePublished(svc, editArgs)
+      : await confirmUpdate(svc, editArgs)
+  }
+
+  const inquiry = resolved
   if (inquiry) {
     const price = inquiryPrice(inquiry, payload)
     if (!price.ok) return json(price.status, price.body)
@@ -388,14 +450,16 @@ Deno.serve(withLogging('submit-create-insyt', corsHeaders, async (req, log) => {
   })
 }))
 
-async function loadDraft(svc: ReturnType<typeof createClient>, creatorEmail: string) {
+async function loadDraft(svc: AnySvc, creatorEmail: string) {
   const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString()
-  const { data, error } = await svc
-    .from('insyts')
-    .select('*, insyt_attachments(*)')
-    .eq('creator_email', creatorEmail)
-    .eq('status', 'draft')
-    .is('inquiry_proposal_id', null)   // inquiry drafts resume from the proposal (GET-328)
+  // Inquiry drafts resume from the proposal (GET-328); bundle drafts from the inquiry (GET-539).
+  const { data, error } = await generalDrafts(
+    svc
+      .from('insyts')
+      .select('*, insyt_attachments(*)')
+      .eq('creator_email', creatorEmail)
+      .eq('status', 'draft'),
+  )
     .gte('created_at', sevenDaysAgo)
     .order('updated_at', { ascending: false })
     .limit(1)
@@ -409,14 +473,15 @@ async function loadDraft(svc: ReturnType<typeof createClient>, creatorEmail: str
 // Each row is the full draft including its attachments, so the frontend can
 // hydrate any of them via the same path as the single-draft resume banner —
 // no second round-trip needed when the user picks one.
-async function listDrafts(svc: ReturnType<typeof createClient>, creatorEmail: string) {
+async function listDrafts(svc: AnySvc, creatorEmail: string) {
   const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString()
-  const { data, error } = await svc
-    .from('insyts')
-    .select('*, insyt_attachments(*)')
-    .eq('creator_email', creatorEmail)
-    .eq('status', 'draft')
-    .is('inquiry_proposal_id', null)   // inquiry drafts resume from the proposal (GET-328)
+  const { data, error } = await generalDrafts(
+    svc
+      .from('insyts')
+      .select('*, insyt_attachments(*)')
+      .eq('creator_email', creatorEmail)
+      .eq('status', 'draft'),
+  )
     .gte('created_at', sevenDaysAgo)
     .order('updated_at', { ascending: false })
     .limit(10)
@@ -426,7 +491,7 @@ async function listDrafts(svc: ReturnType<typeof createClient>, creatorEmail: st
 }
 
 async function discardDraft(
-  svc: ReturnType<typeof createClient>,
+  svc: AnySvc,
   creatorEmail: string,
   payload: Payload,
 ) {
@@ -435,7 +500,7 @@ async function discardDraft(
 
   const { data: row, error: fetchError } = await svc
     .from('insyts')
-    .select('id, creator_email, status')
+    .select('id, creator_email, status, inquiry_proposal_id, bundle_inquiry_id, inquiry_proposal_kind')
     .eq('id', insytId)
     .maybeSingle()
 
@@ -443,6 +508,9 @@ async function discardDraft(
   if (!row) return json(404, { error: 'Draft not found' })
   if (row.creator_email !== creatorEmail) return json(403, { error: 'Not your draft' })
   if (row.status !== 'draft') return json(409, { error: 'Only drafts can be discarded' })
+  // GET-539 (B-S1-AC3): not while it's listed on a bundle proposal.
+  const listed = discardRefusal(row)
+  if (listed) return json(listed.status, listed.body)
 
   // Delete attachments + storage objects.
   const { data: atts } = await svc
@@ -471,23 +539,29 @@ type Fail = { error: string; status: number }
 // The row's own link wins over the payload, so an inquiry draft or insyt stays
 // one whatever the client sends (the choke point can't be skipped by omitting
 // inquiry_proposal_id).
+// GET-539: a bundle insyt (bundle.ts inquiryMode) resolves to a BundleContext instead.
 async function resolveInquiry(
-  svc: ReturnType<typeof createClient>,
+  svc: AnySvc,
   action: Action,
   payload: Payload,
   authUserId: string,
-): Promise<InquiryProposal | Fail | null> {
+  creatorEmail: string,
+): Promise<InquiryProposal | BundleContext | Fail | null> {
   const isEdit = action === 'update_published' || action === 'confirm_update'
   const ref = String(payload.insyt_id || '').trim()
   let rowPid: string | null = null
   let priceLocked = false
+  let row: StoredInquiryRow | null = null
   if (ref && (isEdit || uuidRe.test(ref))) {
     const { data, error } = await svc
       .from('insyts')
-      .select('inquiry_proposal_id, released_at, release_price_cents')
+      .select(
+        'id, inquiry_proposal_id, released_at, release_price_cents, bundle_inquiry_id, inquiry_proposal_kind, edit_frozen_until, creator_email, creator_auth_user_id, price_eur',
+      )
       .eq(isEdit ? 'insyt_id' : 'id', ref)
       .maybeSingle()
     if (error) return { error: error.message, status: 500 }
+    row = (data as StoredInquiryRow | null) ?? null
     rowPid = (data?.inquiry_proposal_id as string | null) ?? null
     // GET-459 §5: read from the stored row, never the payload, so a client can't unlock it.
     priceLocked = isPriceLocked(data as { released_at: string | null; release_price_cents: number | null } | null)
@@ -496,16 +570,57 @@ async function resolveInquiry(
   if (asked && !uuidRe.test(asked)) return { error: 'inquiry_proposal_id must be a UUID', status: 400 }
   if (asked && rowPid && asked !== rowPid) return { error: 'This insyt belongs to another proposal', status: 400 }
   if (asked && !rowPid && isEdit) return { error: 'This insyt isn’t an inquiry delivery', status: 400 }
+  const askedBundle = String(payload.bundle_inquiry_id || '').trim() || null
+  if (askedBundle && !uuidRe.test(askedBundle)) return { error: 'bundle_inquiry_id must be a UUID', status: 400 }
   const pid = rowPid || asked
-  if (!pid) return null
-  const proposal = await loadOwnProposal(svc, pid, authUserId)
-  if ('error' in proposal) return proposal
-  return { ...proposal, price_locked: priceLocked }
+  if (!pid && !askedBundle && inquiryMode(row, {}) !== 'bundle') return null
+  const proposal = pid ? await loadOwnProposal(svc, pid, authUserId) : null
+  if (proposal && 'error' in proposal) return proposal
+  if (inquiryMode(row, { bundle_inquiry_id: askedBundle }, proposal?.kind) !== 'bundle') {
+    return { ...proposal!, price_locked: priceLocked }
+  }
+
+  // ── GET-539 bundle mode ──
+  // An unlisted bundle draft has no proposal to prove ownership: check the row itself, and
+  // answer someone else's like a missing one.
+  if (row && !ownsRow(row, authUserId, creatorEmail)) {
+    return { error: isEdit ? 'Insyt not found' : 'Draft not found', status: 404 }
+  }
+  if (askedBundle && row && row.bundle_inquiry_id !== askedBundle) {
+    return { error: 'This insyt isn’t written for this inquiry', status: 400 }
+  }
+  // A bundle's insyts are put on it by its lines, never by a save naming the proposal.
+  if (asked && !rowPid) return { error: 'Add insyts to a bundle from the proposal', status: 400 }
+  return {
+    bundle: true,
+    inquiryId: row?.bundle_inquiry_id || proposal?.inquiry_id || askedBundle,
+    isNew: !ref,
+    proposal: proposal
+      ? { id: proposal.id, status: proposal.status, checkout_locked_until: proposal.checkout_locked_until ?? null }
+      : null,
+    editFrozenUntil: row?.edit_frozen_until ?? null,
+    priceLocked,
+    storedPriceCents: row?.price_eur ?? null,
+  }
+}
+
+// The stored fields resolveInquiry reads (GET-328 / GET-459 / GET-539).
+type StoredInquiryRow = {
+  id: string
+  inquiry_proposal_id: string | null
+  released_at: string | null
+  release_price_cents: number | null
+  bundle_inquiry_id: string | null
+  inquiry_proposal_kind: string | null
+  edit_frozen_until: string | null
+  creator_email: string | null
+  creator_auth_user_id: string | null
+  price_eur: number | null
 }
 
 // Resume the draft of one proposal (the RN create screen opened from it).
 async function loadInquiryDraft(
-  svc: ReturnType<typeof createClient>,
+  svc: AnySvc,
   creatorEmail: string,
   proposalId: string,
   authUserId: string,
@@ -513,6 +628,8 @@ async function loadInquiryDraft(
   if (!uuidRe.test(proposalId)) return json(400, { error: 'inquiry_proposal_id must be a UUID' })
   const proposal = await loadOwnProposal(svc, proposalId, authUserId)
   if ('error' in proposal) return json(proposal.status, { error: proposal.error })
+  // GET-539: a bundle has N insyts; each is loaded by its insyt_id.
+  if (proposal.kind === 'bundle') return json(400, { error: 'Load a bundle’s insyts by insyt_id' })
   const { data, error } = await svc
     .from('insyts')
     .select('*, insyt_attachments(*)')
@@ -527,7 +644,7 @@ async function loadInquiryDraft(
 // Publish a private delivery (no n8n — see inquiry.ts). The draft row, when
 // there is one, becomes the insyt: same id, like the n8n upsert.
 async function submitPrivate(
-  svc: ReturnType<typeof createClient>,
+  svc: AnySvc,
   args: {
     inquiry: InquiryProposal
     creatorEmail: string
@@ -616,7 +733,7 @@ async function submitPrivate(
 }
 
 async function saveDraft(
-  svc: ReturnType<typeof createClient>,
+  svc: AnySvc,
   args: {
     authUserId: string
     creatorEmail: string
@@ -625,6 +742,8 @@ async function saveDraft(
     payload: Payload
     tags: string[]
     inquiry?: InquiryProposal | null
+    // GET-539: a bundle draft's own fields (bundle.ts planBundleAction)
+    bundleFields?: Record<string, unknown>
   },
 ) {
   const { creatorEmail, payload, tags, inquiry } = args
@@ -657,6 +776,7 @@ async function saveDraft(
     // Drafts are hidden anyway; private from the first save so nothing can
     // ever publish this row publicly by mistake (S7-AC1).
     ...(inquiry ? { inquiry_proposal_id: inquiry.id, visibility: 'private' } : {}),
+    ...(args.bundleFields || {}),
   }
 
   let savedId: string | null = null
@@ -721,7 +841,7 @@ async function saveDraft(
 
 // ─── Edit-published shared helpers (GET-71) ──────────────────────────────────
 
-type Svc = ReturnType<typeof createClient>
+type Svc = AnySvc
 
 type OwnedInsyt = {
   id: string
@@ -742,6 +862,10 @@ type OwnedInsyt = {
   inquiry_proposal_id: string | null
   // GET-486 B2: the content revision a rules confirmation covers
   content_rev: number | null
+  // GET-539: a bundle insyt — its inquiry, the kind of its proposal, and the DD-12 freeze
+  bundle_inquiry_id: string | null
+  inquiry_proposal_kind: string | null
+  edit_frozen_until: string | null
 }
 
 type OwnerGate = OwnedInsyt | { error: string; status: number }
@@ -759,7 +883,7 @@ async function assertOwner(
   const { data, error } = await svc
     .from('insyts')
     .select(
-      'id, insyt_id, creator_email, creator_auth_user_id, status, title, abstract, content_type, sport, body_html, price_eur, tags, thumbnail_url, visibility, inquiry_proposal_id, content_rev',
+      'id, insyt_id, creator_email, creator_auth_user_id, status, title, abstract, content_type, sport, body_html, price_eur, tags, thumbnail_url, visibility, inquiry_proposal_id, content_rev, bundle_inquiry_id, inquiry_proposal_kind, edit_frozen_until',
     )
     .eq('insyt_id', insytId)
     .maybeSingle()
@@ -984,27 +1108,32 @@ async function persistEditAndRepublish(
     .eq('id', stored.id)
   if (upErr) return { error: upErr.message, status: 500 }
 
-  // Resync attachments (same add/remove strategy as saveDraft — avoids orphans).
-  await svc.from('insyt_attachments').delete().eq('insyt_id', stored.id)
-  const atts: Attachment[] = [
-    ...(payload.cover ? [{ ...payload.cover, kind: 'thumbnail' as const, position: 0 }] : []),
-    ...((payload.images || []).map((a, i) => ({ ...a, kind: 'image' as const, position: i + 1 }))),
-    ...((payload.videos || []).map((a, i) => ({ ...a, kind: 'video' as const, position: i + 1 }))),
-    ...((payload.pdfs || []).map((a, i) => ({ ...a, kind: 'pdf' as const, position: i + 1 }))),
-  ]
-  if (atts.length > 0) {
-    const rows = atts.map(a => ({
-      insyt_id: stored.id,
-      kind: a.kind,
-      bucket: a.bucket,
-      storage_path: a.path,
-      filename: a.filename || null,
-      mime: a.mime || null,
-      size_bytes: a.size_bytes || null,
-      position: a.position ?? null,
-    }))
-    const { error: attErr } = await svc.from('insyt_attachments').insert(rows)
-    if (attErr) console.error('[submit-create-insyt] edit attachment insert failed', attErr)
+  // GET-539: a frozen bundle insyt only reaches here on a non-content edit (freezeRefusal
+  // answered the content ones), and attachments are content: leave them untouched so the
+  // insyt_attachments freeze trigger isn't hit on every price/tag edit.
+  if (!isFuture(stored.edit_frozen_until, new Date())) {
+    // Resync attachments (same add/remove strategy as saveDraft — avoids orphans).
+    await svc.from('insyt_attachments').delete().eq('insyt_id', stored.id)
+    const atts: Attachment[] = [
+      ...(payload.cover ? [{ ...payload.cover, kind: 'thumbnail' as const, position: 0 }] : []),
+      ...((payload.images || []).map((a, i) => ({ ...a, kind: 'image' as const, position: i + 1 }))),
+      ...((payload.videos || []).map((a, i) => ({ ...a, kind: 'video' as const, position: i + 1 }))),
+      ...((payload.pdfs || []).map((a, i) => ({ ...a, kind: 'pdf' as const, position: i + 1 }))),
+    ]
+    if (atts.length > 0) {
+      const rows = atts.map(a => ({
+        insyt_id: stored.id,
+        kind: a.kind,
+        bucket: a.bucket,
+        storage_path: a.path,
+        filename: a.filename || null,
+        mime: a.mime || null,
+        size_bytes: a.size_bytes || null,
+        position: a.position ?? null,
+      }))
+      const { error: attErr } = await svc.from('insyt_attachments').insert(rows)
+      if (attErr) console.error('[submit-create-insyt] edit attachment insert failed', attErr)
+    }
   }
 
   // Re-run publish (the publish pipeline with is_edit:true). The row is already
@@ -1072,6 +1201,9 @@ async function updatePublished(
   }
   const rulesRefused = editRulesRefusal(args.rules, diff.content)
   if (rulesRefused) return rulesRefused
+  // GET-539 (B-S6-AC7): a bought bundle insyt's content is frozen; the trigger would refuse too.
+  const frozen = freezeRefusal(gate, diff.content, new Date())
+  if (frozen) return json(frozen.status, frozen.body)
 
   const n = await buyerCount(svc, insytId)
   if (n >= 1) {
@@ -1130,6 +1262,9 @@ async function confirmUpdate(
   }
   const rulesRefused = editRulesRefusal(args.rules, diff.content)
   if (rulesRefused) return rulesRefused
+  // GET-539 (B-S6-AC7): a bought bundle insyt's content is frozen; the trigger would refuse too.
+  const frozen = freezeRefusal(gate, diff.content, new Date())
+  if (frozen) return json(frozen.status, frozen.body)
 
   const persisted = await persistEditAndRepublish(svc, {
     stored: gate,

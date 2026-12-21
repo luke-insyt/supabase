@@ -161,7 +161,11 @@ begin
     set sports                = excluded.sports,
         content_types         = excluded.content_types,
         provide_content_types = excluded.provide_content_types,
-        intent                = excluded.intent,
+        -- no data loss (Lukas 2026-12-21): the derived intent is ADDED to what the user
+        -- already had, never replacing it (a creator who only fills the read side stays a creator)
+        intent                = array(select distinct x from unnest(
+                                  coalesce(public.user_content_preferences.intent, '{}') || excluded.intent) x
+                                  order by x),
         markets_completed_at  = excluded.markets_completed_at;
 end;
 $function$;

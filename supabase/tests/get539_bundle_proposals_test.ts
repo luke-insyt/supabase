@@ -215,13 +215,20 @@ function fx(pg: PGlite) {
       [requester, o.status ?? 'open', o.wanted === undefined ? 3 : o.wanted, o.mode ?? 'exclusive'],
     )).id
   // A private bundle draft, as the edge fn's bundle mode writes it.
-  const draft = async (owner: string, inq: string | null, o: { abstract?: string; title?: string; readTime?: number | null } = {}) =>
+  const draft = async (
+    owner: string,
+    inq: string | null,
+    o: { abstract?: string; title?: string; readTime?: number | null; sport?: string | null } = {},
+  ) =>
     (await one<{ id: string }>(
       pg,
       `insert into public.insyts (title, abstract, body_html, read_time_min, price_eur, status, is_hidden, visibility,
-                                  creator_email, creator_auth_user_id, bundle_inquiry_id, thumbnail_url)
-       values ($1, $2, '<p>body</p>', $6, 0, 'draft', true, 'private', $3, $4, $5, 'drafts/path.jpg') returning id`,
-      [o.title ?? 'A player', o.abstract ?? 'The Preview.', emails.get(owner) ?? null, owner, inq, o.readTime === undefined ? 4 : o.readTime],
+                                  creator_email, creator_auth_user_id, bundle_inquiry_id, thumbnail_url, sport)
+       values ($1, $2, '<p>body</p>', $6, 0, 'draft', true, 'private', $3, $4, $5, 'drafts/path.jpg', $7) returning id`,
+      [
+        o.title ?? 'A player', o.abstract ?? 'The Preview.', emails.get(owner) ?? null, owner, inq,
+        o.readTime === undefined ? 4 : o.readTime, o.sport === undefined ? 'soccer' : o.sport,
+      ],
     )).id
   type Line = { insyt_uuid: string; price_cents: number; public_price_cents?: number }
   const submit = async (inq: string, who: string, lines: Line[], rules: unknown = RULES, message = 'Three ready reports.') =>
@@ -1114,6 +1121,84 @@ Deno.test('read time: a listed insyt needs read_time_min > 0 (bundle_line_read_t
   assertEquals((await f.submit(q, ana, [{ insyt_uuid: await f.draft(ana, q, { readTime: 1 }), price_cents: 1000 }])).result, 'ok')
 })
 
+Deno.test('publish validation: a listed insyt needs a title (not the save placeholder) and a sport, at submit, on edit and on a raw insert', async () => {
+  const f = await db()
+  const req = await f.user('req@x.test')
+  const ana = await f.insyter('ana')
+  const q = await f.inquiry(req, { wanted: 10 })
+  const reason = async (id: string) => {
+    const r = await f.submit(q, ana, [{ insyt_uuid: id, price_cents: 1000 }])
+    return r.reason ?? r.result
+  }
+  // save_draft stores a blank title as 'Untitled draft' and a blank sport as 'soccer'.
+  assertEquals(await reason(await f.draft(ana, q, { title: 'Untitled draft' })), 'not_publishable', 'the save placeholder')
+  assertEquals(await reason(await f.draft(ana, q, { title: '   ' })), 'not_publishable', 'a blank title')
+  assertEquals(await reason(await f.draft(ana, q, { sport: null })), 'not_publishable', 'no sport')
+  assertEquals(await reason(await f.draft(ana, q, { sport: ' ' })), 'not_publishable', 'a blank sport')
+  assertEquals((await one<{ n: number }>(f.pg, `select count(*)::int n from public.inquiry_proposals`)).n, 0, 'nothing written')
+  // The 150-character cap (the column caps it on this schema; the rule says it anyway).
+  const capped = (t: string) => one<{ r: boolean }>(f.pg, `select public.bundle_insyt_publishable($1, 'soccer') r`, [t]).then((x) => x.r)
+  assertEquals([await capped('x'.repeat(150)), await capped('x'.repeat(151)), await capped('  Untitled draft  ')], [true, false, false])
+
+  // The lines guard is the backstop for both RPCs: an edit adding one, and a raw insert.
+  const b = await f.bundle(q, ana, 1)
+  const before = (await f.prop(b.pid)).version
+  const bad = await f.draft(ana, q, { title: 'Untitled draft' })
+  const e = await rejects(f.pg.query(
+    `select public.update_bundle_lines($1, $2, $3::jsonb, null, $4::jsonb, null, null, false, null)`,
+    [b.pid, ana, JSON.stringify([{ insyt_uuid: b.ids[0], price_cents: 1000 }, { insyt_uuid: bad, price_cents: 1000 }]), JSON.stringify(RULES)],
+  ))
+  assertEquals([e.code, e.message], ['P0001', 'bundle_line_publish'])
+  assertEquals([(await f.lines(b.pid)).length, (await f.prop(b.pid)).version], [1, before], 'the edit rolled back whole')
+  const raw = await rejects(f.pg.query(`insert into public.inquiry_proposal_lines (proposal_id, insyt_uuid, price_cents) values ($1, $2, 1000)`,
+    [b.pid, await f.draft(ana, q, { sport: null })]))
+  assertEquals(raw.message, 'bundle_line_publish')
+  // Fixed → listable.
+  await f.pg.query(`update public.insyts set title = 'Left back, U19' where id = $1`, [bad])
+  assertEquals(await reason(bad), 'ok')
+})
+
+Deno.test('unpublish releases the unlisted bundle drafts; a pending bundle keeps its lines; expiry writes nothing', async () => {
+  const f = await db()
+  const req = await f.user('req@x.test')
+  const ana = await f.insyter('ana')
+  const released = async (id: string) => {
+    const r = await f.ins(id)
+    return [r.inquiry_proposal_id, r.bundle_inquiry_id, r.visibility, r.status]
+  }
+  const PUBLIC_DRAFT = [null, null, 'public', 'draft']
+
+  const q = await f.inquiry(req, { wanted: 10 })
+  const unlisted = await f.draft(ana, q)
+  const pending = await f.bundle(q, ana, 2)
+  const declined = await f.bundle(q, ana, 1)
+  await one(f.pg, `select public.decline_inquiry_proposal($1, $2, 'no')`, [declined.pid, req])
+  assertEquals((await f.ins(declined.ids[0])).bundle_inquiry_id, q, 'declined while live: still a bundle draft')
+
+  await f.pg.query(`update public.inquiries set status = 'unpublished' where id = $1`, [q])
+  for (const id of [unlisted, declined.ids[0]]) assertEquals(await released(id), PUBLIC_DRAFT, id)
+  // The pending bundle is still acceptable after an unpublish: untouched.
+  assertEquals((await f.prop(pending.pid)).status, 'submitted')
+  assertEquals((await f.lines(pending.pid)).length, 2)
+  for (const id of pending.ids) {
+    const r = await f.ins(id)
+    assertEquals([r.inquiry_proposal_id, r.bundle_inquiry_id, r.visibility], [pending.pid, q, 'private'], id)
+  }
+  // Withdrawn while unpublished → released straight away, not stranded.
+  await f.pg.query(`update public.inquiry_proposals set status = 'withdrawn' where id = $1`, [pending.pid])
+  for (const id of pending.ids) assertEquals(await released(id), PUBLIC_DRAFT, id)
+  // Re-publishing doesn't re-attach anything.
+  await f.pg.query(`update public.inquiries set status = 'open' where id = $1`, [q])
+  assertEquals(await released(unlisted), PUBLIC_DRAFT)
+
+  // Expiry is derived (open_until passed), never a status write: the drafts stay bundle drafts.
+  const q2 = await f.inquiry(req, { wanted: 10 })
+  const d2 = await f.draft(ana, q2)
+  await f.pg.query(`update public.inquiries set open_until = now() - interval '1 day' where id = $1`, [q2])
+  const r2 = await f.ins(d2)
+  assertEquals([r2.bundle_inquiry_id, r2.visibility], [q2, 'private'])
+})
+
 // ── purchases indexes ───────────────────────────────────────────────────────
 
 Deno.test('indexes: two N-row sessions coexist; a single-insyt duplicate is still refused by both', async () => {
@@ -1176,7 +1261,7 @@ Deno.test('privileges: RPCs service_role only; the lines table and the recreated
     'public.insyts_bundle_freeze()', 'public.insyt_attachments_bundle_freeze()', 'public.insyts_bundle_version()',
     'public.inquiry_proposals_bundle_status()', 'public.inquiries_bundle_drafts_release()', 'public.creator_own_sales()',
     'public.inquiries_bundle_checkout_guard()', 'public.inquiry_bundle_checkout_open(uuid)',
-    'public.inquiry_retire_for_deleted_requester(uuid)',
+    'public.inquiry_retire_for_deleted_requester(uuid)', 'public.bundle_insyt_publishable(text, text)',
   ]) {
     assertEquals([await fn('anon', sig), await fn('authenticated', sig)], [false, false], sig)
   }

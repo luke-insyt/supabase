@@ -296,7 +296,9 @@ Deno.serve(withLogging('submit-create-insyt', corsHeaders, async (req, log) => {
     const plan = planBundleAction(action, resolved, payload, new Date())
     if (!plan.ok) return json(plan.refusal.status, plan.refusal.body)
     if (plan.kind === 'save_draft') {
-      const closed = await bundleInquiryRefusal(svc, plan.inquiryId, authUserId, new Date())
+      const closed = await bundleInquiryRefusal(svc, plan.inquiryId, authUserId, new Date(), {
+        existing: !resolved.isNew,
+      })
       if (closed) return json(closed.status, closed.body)
       return await saveDraft(svc, {
         authUserId,

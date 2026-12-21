@@ -188,6 +188,24 @@ Deno.test('save_draft: the inquiry gate mirrors submitProposal (404 / own / not 
   assertEquals(canReceiveProposals({ ...inq, insyts_wanted: null }, 500, NOW), true)
 })
 
+Deno.test('save_draft of an EXISTING bundle draft: only needs the inquiry live, so expiry / full don\'t strand it', () => {
+  const inq = { status: 'open', open_until: null, insyts_wanted: 3, audience: 'all_insyters', requester_auth_user_id: OTHER }
+  const c = { authUserId: ME, isTarget: false, filled: 0, now: NOW, existing: true }
+  assertEquals(bundleWriteRefusal({ ...inq, open_until: EARLIER }, c), null, 'expired')
+  assertEquals(bundleWriteRefusal(inq, { ...c, filled: 3 }), null, 'full')
+  assertEquals(bundleWriteRefusal({ ...inq, status: 'in_progress', open_until: EARLIER }, c), null)
+  // Not live: the migration's 7b has released its unlisted drafts; a listed one waits for its proposal.
+  for (const status of ['unpublished', 'completed', 'archived']) {
+    assertEquals(bundleWriteRefusal({ ...inq, status }, c)?.status, 409, status)
+  }
+  // Visibility and ownership are unchanged.
+  assertEquals(bundleWriteRefusal({ ...inq, requester_auth_user_id: ME }, c)?.status, 409)
+  assertEquals(bundleWriteRefusal({ ...inq, audience: 'specific' }, c)?.status, 404)
+  // A NEW bundle draft still needs the inquiry to take proposals.
+  assertEquals(bundleWriteRefusal({ ...inq, open_until: EARLIER }, { ...c, existing: false })?.status, 409)
+  assertEquals(bundleWriteRefusal(inq, { ...c, existing: false, filled: 3 })?.status, 409)
+})
+
 Deno.test('filledSlots: a bundle fills one slot per line, an outline proposal one; only filled statuses', () => {
   assertEquals(
     filledSlots([
@@ -219,6 +237,11 @@ Deno.test('bundleInquiryRefusal: reads the inquiry, the target row and the fille
   assertEquals((await bundleInquiryRefusal(targeted.svc, INQ, OTHER, NOW))?.status, 409) // OTHER is the requester
   assertEquals((await bundleInquiryRefusal(open.svc, 'not-a-uuid', ME, NOW))?.status, 400)
   assertEquals((await bundleInquiryRefusal(fakeSvc({ inquiries: [] }).svc, INQ, ME, NOW))?.status, 404)
+  // An existing draft on a full or expired inquiry still saves.
+  assertEquals(await bundleInquiryRefusal(full.svc, INQ, ME, NOW, { existing: true }), null)
+  const expired = fakeSvc({ inquiries: [{ ...base, open_until: EARLIER }], inquiry_proposals: [] })
+  assertEquals((await bundleInquiryRefusal(expired.svc, INQ, ME, NOW))?.status, 409)
+  assertEquals(await bundleInquiryRefusal(expired.svc, INQ, ME, NOW, { existing: true }), null)
 })
 
 // ── edits of a bought bundle insyt ──────────────────────────────────────────

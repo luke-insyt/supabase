@@ -4,7 +4,8 @@
 // inquiry (insyts.bundle_inquiry_id), then lists them on one `kind='bundle'` proposal
 // (inquiry_proposal_lines; the lines trigger sets insyts.inquiry_proposal_id). The requester's
 // payment is what publishes them (RN server, bundle_settle), so here:
-//   * save_draft is the only write: gated on the inquiry still taking proposals, refused while
+//   * save_draft is the only write: gated on the inquiry still taking proposals (an existing
+//     draft: on the inquiry being live, so an expired or full one doesn't strand it), refused while
 //     the listing bundle is in checkout or the insyt is frozen (bought, DD-12), never priced
 //     (the line holds the price), and it stores the derived fields publish would have set;
 //   * submit is refused before any publish step;
@@ -203,18 +204,30 @@ export function filledSlots(
     .reduce((n, r) => n + (r.kind === 'bundle' ? Number(r.inquiry_proposal_lines?.[0]?.count ?? 0) : 1), 0)
 }
 
+// Live = still open or in progress (a takedown is `unpublished`), whatever its "Open until" or
+// its free slots. Expiry is derived, never written, so nothing releases an expired inquiry's
+// bundle drafts (the migration's 7b releases them on complete / archive / unpublish / takedown).
+export function isLiveInquiry(inq: Pick<GateInquiry, 'status'>): boolean {
+  return inq.status === 'open' || inq.status === 'in_progress'
+}
+
 // submitProposal's answers: not visible → 404, own → 409, not taking proposals → 409.
 // (The caller is an Insyter: index.ts refuses a non-creator before any action.)
+// `existing`: saving a bundle draft that already exists. It only needs the inquiry live — an
+// expired or full inquiry would otherwise strand it (it can't be saved, listed or released);
+// it stays a private bundle draft, listable again if the requester extends "Open until" or a
+// slot frees up. Creating a new bundle draft still needs the inquiry to take proposals.
 export function bundleWriteRefusal(
   inq: GateInquiry | null,
-  ctx: { authUserId: string; isTarget: boolean; filled: number; now: Date },
+  ctx: { authUserId: string; isTarget: boolean; filled: number; now: Date; existing?: boolean },
 ): Refusal | null {
   if (!inq || inq.status === 'draft') return { status: 404, body: { error: 'Not found' } }
   if (inq.requester_auth_user_id === ctx.authUserId) {
     return { status: 409, body: { error: 'You can’t write insyts for your own inquiry.' } }
   }
   if (inq.audience === 'specific' && !ctx.isTarget) return { status: 404, body: { error: 'Not found' } }
-  if (!canReceiveProposals(inq, ctx.filled, ctx.now)) {
+  const open = ctx.existing ? isLiveInquiry(inq) : canReceiveProposals(inq, ctx.filled, ctx.now)
+  if (!open) {
     return { status: 409, body: { error: 'This inquiry isn’t taking new proposals.' } }
   }
   return null
@@ -225,6 +238,7 @@ export async function bundleInquiryRefusal(
   inquiryId: string,
   authUserId: string,
   now: Date,
+  opts: { existing?: boolean } = {},
 ): Promise<Refusal | null> {
   if (!uuidRe.test(inquiryId)) return { status: 400, body: { error: 'bundle_inquiry_id must be a UUID' } }
   const { data, error } = await svc
@@ -257,6 +271,7 @@ export async function bundleInquiryRefusal(
     isTarget: !!target.data,
     filled: filledSlots((props.data as Parameters<typeof filledSlots>[0] | null) ?? []),
     now,
+    existing: opts.existing,
   })
 }
 

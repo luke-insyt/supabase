@@ -30,6 +30,10 @@ export type InquiryProposal = {
   access_mode: AccessMode
   // GET-459 §5: the insyt being edited is a released open-mode insyt — its price is €0 for good.
   price_locked?: boolean
+  // GET-539: 'outline' or 'bundle' (bundle.ts), its inquiry, and the bundle checkout lock.
+  kind?: string
+  inquiry_id?: string
+  checkout_locked_until?: string | null
 }
 
 type Fail = { error: string; status: number }
@@ -44,7 +48,7 @@ export async function loadOwnProposal(
 ): Promise<InquiryProposal | Fail> {
   const { data, error } = await svc
     .from('inquiry_proposals')
-    .select('id, status, price_cents, insyter_auth_user_id, inquiries(access_mode, is_exclusive)')
+    .select('id, status, price_cents, insyter_auth_user_id, kind, inquiry_id, checkout_locked_until, inquiries(access_mode, is_exclusive)')
     .eq('id', proposalId)
     .maybeSingle()
   if (error) return { error: error.message, status: 500 }
@@ -54,6 +58,9 @@ export async function loadOwnProposal(
       status: string
       price_cents: number
       insyter_auth_user_id: string | null
+      kind: string | null
+      inquiry_id: string
+      checkout_locked_until: string | null
       inquiries: { access_mode: string | null; is_exclusive: boolean } | null
     }
     | null
@@ -63,6 +70,9 @@ export async function loadOwnProposal(
     status: row.status,
     price_cents: Number(row.price_cents),
     access_mode: accessMode(row.inquiries),
+    kind: row.kind ?? 'outline',
+    inquiry_id: row.inquiry_id,
+    checkout_locked_until: row.checkout_locked_until ?? null,
   }
 }
 

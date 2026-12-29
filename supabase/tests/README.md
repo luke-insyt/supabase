@@ -278,3 +278,23 @@ refused), invoker rights, search_path pinned. 5 tests.
 ```bash
 DENO_NO_PACKAGE_JSON=1 npx -y deno@2.1.4 test -A supabase/tests/get559_social_rollup_test.ts
 ```
+
+## get539_bundle_proposals_test.ts — GET-539: bundle proposals (Phase 1)
+
+**Offline (PGlite, no network/secrets):** replays the real migration chain GET-539 builds on
+(GET-318 → 328 → 332 §1 → 318 attach → 370 → 375 → 330/357 → 459 ×3 → 470 → 486 content rules →
+467 ×2 → 496) over a stand-in of the pre-GET-318 tables with Supabase's default privileges, then
+applies `20261221200000_get539_bundle_proposals.sql` and asserts: the outline 23505 kept (and
+the kind backfill) while a bundle holds N, one pending/paid proposal per insyt; the lines guard
+(lock, status, cascade, set-null, attachments cascade); versioning (lines, title/Preview/read
+time bump, body doesn't, all refused while locked, the full banner cleared); the freeze for the
+service role too; slots and caps (N slots per paid bundle, outline = 1, a bundle = 1 against the
+per-Insyter cap, reevaluate skipping a locked bundle, close-by-requester skipping a delivered
+bundle); the status triggers and the unlisted-draft release; accept refusing a bundle; the
+checkout lock/release; `bundle_settle` (inserted, duplicate, orphaned, exclusive/timed/open
+maps); one rules confirmation per listed insyt; the widened purchase indexes; `creator_own_sales`;
+the grants; outline compatibility; re-runnable. 23 tests, ~13 s.
+
+```bash
+DENO_NO_PACKAGE_JSON=1 deno test -A supabase/tests/get539_bundle_proposals_test.ts
+```

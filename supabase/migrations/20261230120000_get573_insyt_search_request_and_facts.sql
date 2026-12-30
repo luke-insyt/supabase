@@ -181,8 +181,9 @@ drop function if exists insyt_search.match(text[], text[], text[], integer, text
 -- rating, then recency; tier 4 by rating and recency only (no score derived from paid content)
 -- and keeps up to 5 slots of p_max so broad free matches can't crowd it out.
 --
--- FACT MATCHING IS EXACT, NEVER FREE TEXT: a fact matches only when its whole normalised value
--- equals a found player's name or a strong request term (lower-cased, punctuation → space).
+-- FACT MATCHING IS EXACT, KIND-AWARE, NEVER FREE TEXT: a player fact matches only when its whole
+-- normalised value equals a FOUND player's name; any other fact only a strong request term
+-- (lower-cased, punctuation → space).
 -- p_words (what a buyer types freely) is never compared with facts, so facts can't be probed
 -- word by word ("injury", "slow") to learn what a paid report says.
 create or replace function insyt_search.match(
@@ -247,13 +248,17 @@ as $$
       -- an Insyter is matched only by a term that is their whole (multi-word) display name
       array(select pg_catalog.lower(t) from (select t from strong_terms union select t from word_terms) a
              where pg_catalog.array_length(pg_catalog.regexp_split_to_array(t, '\s+'), 1) >= 2) as insyter_terms,
-      -- what a fact may equal: found players' names + strong terms, normalised (never p_words)
-      array(select pg_catalog.btrim(pg_catalog.regexp_replace(pg_catalog.lower(v), '[^[:alnum:]]+', ' ', 'g'))
-              from (select name as v from names union select t from strong_terms) a) as fact_probes
+      -- what a fact may equal, normalised (never p_words), BY KIND: a player fact only a found player's name
+      -- (buyers can't type a name in as a club/event term to ask whether a paid report covers that player);
+      -- club / league / country / position / age-group facts only a strong request term
+      array(select pg_catalog.btrim(pg_catalog.regexp_replace(pg_catalog.lower(name), '[^[:alnum:]]+', ' ', 'g'))
+              from names) as name_probes,
+      array(select pg_catalog.btrim(pg_catalog.regexp_replace(pg_catalog.lower(t), '[^[:alnum:]]+', ' ', 'g'))
+              from strong_terms) as term_probes
   ),
   -- live facts: not removed, the insyt's switch on, the Insyter's account switch on; one row per fact
   live_facts as (
-    select f.insyt_id as row_id,
+    select f.insyt_id as row_id, f.kind,
            pg_catalog.btrim(pg_catalog.regexp_replace(pg_catalog.lower(f.value), '[^[:alnum:]]+', ' ', 'g')) as nv
       from public.insyt_search_facts f
       join public.insyts i on i.id = f.insyt_id
@@ -285,7 +290,11 @@ as $$
              when sc.n > 0 then 2
              when (q.words_q is not null and d.doc @@ q.words_q)
                   or pg_catalog.lower(coalesce(d.creator_display_name, '')) = any (q.insyter_terms) then 3
-             when exists (select 1 from live_facts lf where lf.row_id = d.row_id and lf.nv = any (q.fact_probes)) then 4
+             when exists (
+                    select 1 from live_facts lf
+                     where lf.row_id = d.row_id
+                       and case when lf.kind = 'player' then lf.nv = any (q.name_probes) else lf.nv = any (q.term_probes) end
+                  ) then 4
            end as tier
       from docs d
       cross join q
@@ -362,7 +371,7 @@ grant execute on function insyt_search.by_ids(text[]) to insyt_search_reader;
 
 -- insyts_with_facts: published insyts with >= 1 live fact; fact_searches: searches whose
 -- Insyts tab showed one of their insyts because of a fact; purchases_after: purchases of
--- such an insyt by that searcher within 30 days of the search. Clicks come from PostHog
+-- such an insyt by that searcher within 30 days of the search (paid only, not refunded). Clicks come from PostHog
 -- (social_search_insyt_opened joined on search_id + insyt_id with insyt_search_fact_hits).
 -- security_invoker: the view runs with the caller's rights, so it is as closed as its tables.
 create or replace view public.insyt_search_fact_usage
@@ -384,6 +393,7 @@ hits_per as (
            on p.insyt_id = h.insyt_id
           and lower(p.buyer_email) = lower(u.email)
           and coalesce(p.purchased_at, p.created_at) between h.created_at and h.created_at + interval '30 days'
+          and p.payment_status = 'paid'
    group by h.creator_id
 )
 select coalesce(f.creator_id, h.creator_id) as creator_id,

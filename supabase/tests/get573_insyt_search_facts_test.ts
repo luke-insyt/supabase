@@ -24,6 +24,7 @@ const get340 = await read('20261017220908_get340_insyt_search_reader.sql')
 const get493 = await read('20261127130000_get493_insyt_derived_attributes.sql')
 const get573 = await read('20261230120000_get573_insyt_search_request_and_facts.sql')
 const get573role = await read('20261231120000_get573_facts_by_role.sql')
+const get573admin = await read('20261231180000_get573_fact_admin_role.sql')
 
 const U1 = '11111111-1111-1111-1111-111111111111'
 const U2 = '22222222-2222-2222-2222-222222222222'
@@ -208,6 +209,21 @@ Deno.test('the migration switches the feature on for exactly one named account, 
   const r = (await pg.query<Row>('select email, roles from public.users order by email')).rows
   assertEquals(r.map((x) => [x.email, x.roles]), [
     ['Lukas.Lampe@ll-endeavors.com', ['admin', 'fact-extraction']],
+    ['someone@x.io', ['admin']],
+  ])
+  await pg.close()
+})
+
+Deno.test('"Searchable facts admin" is switched on for exactly one named account, idempotently', async () => {
+  const pg = new PGlite()
+  await pg.exec(STAND_IN)
+  await pg.exec(`insert into public.users (auth_user_id, email, roles) values
+    ('${U1}', 'Lukas.Lampe@ll-endeavors.com', '{admin,fact-extraction}'), ('${U2}', 'someone@x.io', '{admin}')`)
+  await pg.exec(get573admin)
+  await pg.exec(get573admin)
+  const r = (await pg.query<Row>('select email, roles from public.users order by email')).rows
+  assertEquals(r.map((x) => [x.email, x.roles]), [
+    ['Lukas.Lampe@ll-endeavors.com', ['admin', 'fact-extraction', 'fact-admin']],
     ['someone@x.io', ['admin']],
   ])
   await pg.close()

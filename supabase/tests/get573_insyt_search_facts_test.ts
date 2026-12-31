@@ -9,6 +9,7 @@
 //   - a fact is NEVER returned in any column (canary), and matches only by exact equality, BY KIND:
 //     a player fact only a found player's name, other facts only a strong term — never a free word;
 //   - p_facts = false, the per-insyt switch, the account switch and a removal each stop fact matches;
+//   - only Insyters with the 'fact-extraction' role have facts that match (20261231120000);
 //   - the reader, anon and authenticated can read none of the new tables or the usage view;
 //   - the old 4-argument call still works; the usage view counts hits + paid purchases.
 //
@@ -22,6 +23,7 @@ const read = (f: string) => Deno.readTextFile(new URL(f, MIGRATIONS))
 const get340 = await read('20261017220908_get340_insyt_search_reader.sql')
 const get493 = await read('20261127130000_get493_insyt_derived_attributes.sql')
 const get573 = await read('20261230120000_get573_insyt_search_request_and_facts.sql')
+const get573role = await read('20261231120000_get573_facts_by_role.sql')
 
 const U1 = '11111111-1111-1111-1111-111111111111'
 const U2 = '22222222-2222-2222-2222-222222222222'
@@ -31,7 +33,7 @@ const CANARY = 'Zebrafinch Quillworth'
 const STAND_IN = `
 create role anon; create role authenticated; create role service_role;
 create schema auth; create table auth.users (id uuid primary key);
-create table public.users (auth_user_id uuid, profile_image_url text, email text);
+create table public.users (auth_user_id uuid, profile_image_url text, email text, roles text[] default '{}');
 create table public.purchases (buyer_email text, insyt_id text, payment_status text, created_at timestamptz default now(), purchased_at timestamptz);
 create table public.social_search_areas (id text primary key, name text, search_terms text[], follow_up_instructions text,
   sort_order int, version int, updated_by text, updated_at timestamptz);
@@ -52,7 +54,7 @@ grant all on all tables in schema public to anon, authenticated;
 
 const FIXTURES = `
 insert into auth.users values ('${U1}'), ('${U2}');
-insert into public.users values ('${U2}', null, 'buyer@x.io');
+insert into public.users values ('${U2}', null, 'buyer@x.io', '{insyter,fact-extraction}');
 insert into public.insyts (id, insyt_id, title, abstract, sport, content_type, tags, rating_avg, creator_auth_user_id, creator_display_name, body_html) values
  ('${ROW(1)}', 'i1', 'Mohamed Salah deep dive', 'Winger analysis', 'Soccer', 'Scouting report', '{}', 4.0, '${U1}', 'Jonas Hansen', '${CANARY} body'),
  ('${ROW(2)}', 'i2', 'Danish second tier left-backs', 'Full-backs to watch', 'Soccer', 'Other', '{left-back}', 3.0, '${U1}', 'Jonas Hansen', ''),
@@ -75,6 +77,8 @@ async function db(): Promise<PGlite> {
   await pg.exec(get493)
   await pg.exec(get573)
   await pg.exec(get573) // re-runnable
+  await pg.exec(get573role)
+  await pg.exec(get573role) // re-runnable
   await pg.exec(FIXTURES)
   return pg
 }
@@ -177,5 +181,34 @@ Deno.test('AC14: the usage view counts fact searches and paid purchases after th
   const r = (await pg.query<Row>(`select * from public.insyt_search_fact_usage where creator_id = '${U2}'`)).rows
   assertEquals(r.length, 1)
   assertEquals([Number(r[0].insyts_with_facts), Number(r[0].fact_searches), Number(r[0].purchases_after)], [1, 1, 1])
+  await pg.close()
+})
+
+Deno.test("facts by role: only an Insyter with 'fact-extraction' has facts that match; taking it away stops them", async () => {
+  const pg = await db()
+  assertEquals(ids(await match(pg, { names: [CANARY] })), ['i3:facts'])
+  await pg.exec(`update public.users set roles = '{insyter,admin}' where auth_user_id = '${U2}'`)
+  assertEquals(ids(await match(pg, { names: [CANARY] })), [], 'without the role (admin alone is not it) the fact is silent')
+  assertEquals(ids(await match(pg, { terms: ['Scouting list December'] })).length > 0, true, 'the free fields still match')
+  await pg.exec(`update public.users set roles = '{fact-extraction}' where auth_user_id = '${U2}'`)
+  assertEquals(ids(await match(pg, { names: [CANARY] })), ['i3:facts'], 'ticking it again brings the facts back')
+  await pg.close()
+})
+
+Deno.test('the migration switches the feature on for exactly one named account, idempotently', async () => {
+  const pg = new PGlite()
+  await pg.exec(STAND_IN)
+  await pg.exec(get340.replace(/^drop function if exists public\.social_search_save_area[\s\S]*?to service_role;\n/m, ''))
+  await pg.exec(get493)
+  await pg.exec(get573)
+  await pg.exec(`insert into public.users (auth_user_id, email, roles) values
+    ('${U1}', 'Lukas.Lampe@ll-endeavors.com', '{admin}'), ('${U2}', 'someone@x.io', '{admin}')`)
+  await pg.exec(get573role)
+  await pg.exec(get573role)
+  const r = (await pg.query<Row>('select email, roles from public.users order by email')).rows
+  assertEquals(r.map((x) => [x.email, x.roles]), [
+    ['Lukas.Lampe@ll-endeavors.com', ['admin', 'fact-extraction']],
+    ['someone@x.io', ['admin']],
+  ])
   await pg.close()
 })
